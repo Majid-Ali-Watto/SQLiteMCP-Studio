@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("./lib/api", () => ({ api: mocks.api }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.open, confirm: mocks.confirm }));
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: vi.fn().mockResolvedValue("/home/test") }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => undefined) }));
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: vi.fn().mockResolvedValue(() => undefined) }),
@@ -69,6 +70,21 @@ describe("App", () => {
     expect((await screen.findAllByTitle("/projects/team.db")).length).toBeGreaterThan(0);
     expect(mocks.api.openDatabase).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(2, "users", 100, 0, undefined, undefined));
+  });
+
+  it("the file picker starts in the home folder, then next to the current database", async () => {
+    mocks.open.mockResolvedValue(null);
+    mocks.api.listDatabases.mockResolvedValue([]);
+    const { unmount } = render(<App />);
+    await userEvent.click(screen.getByText("Open Database"));
+    expect(mocks.open).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: "/home/test", multiple: true }));
+    unmount();
+
+    mocks.api.listDatabases.mockResolvedValue([main]);
+    render(<App />);
+    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalled());
+    await userEvent.click(screen.getByText("Open Database"));
+    expect(mocks.open).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath: "/projects" }));
   });
 
   it("switching databases loads data from the chosen one", async () => {

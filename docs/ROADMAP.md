@@ -5,7 +5,7 @@ Build order: backend first and testable without a UI, then the MCP server (verif
 ## Phase 0: Docs and scaffolding ✅ done
 - README, CLAUDE.md, architecture/MCP/security docs.
 - Scaffold Tauri v2 + Vite React-TS project; add Tailwind; configure `Cargo.toml` and `package.json`.
-- **Done when:** `npm run tauri dev` opens an empty window.
+- **Done when:** `make dev` opens the app window.
 
 ## Phase 1: Core backend (`db.rs`, `state.rs`, `commands.rs`) ✅ done
 - `AppState`, `open_database`, `get_schema`, `get_table_data`, `run_sql_query`, value conversion, identifier validation.
@@ -42,7 +42,7 @@ Build order: backend first and testable without a UI, then the MCP server (verif
 ## Phase 5c: Tests, CI, Docker, license ✅ done
 - 48 backend tests, 45 frontend tests (vitest + Testing Library), `scripts/e2e-smoke.sh`.
 - GitHub Actions: frontend, backend (fmt, clippy, tests), macOS/Windows backend tests, headless e2e.
-- `Dockerfile` + `docker-compose.yml` toolchain, `Makefile`, MIT `LICENSE`.
+- `Dockerfile` + `docker-compose.yml` + `Makefile`: the whole project builds, tests and runs in Docker only (`make install`, `make dev`, ...), the window shown on the host screen. MIT `LICENSE`.
 
 ## Phase 6: Packaging and release (not started)
 - App icons, `tauri build` bundles for Linux (deb/AppImage), macOS, Windows; CI build matrix.

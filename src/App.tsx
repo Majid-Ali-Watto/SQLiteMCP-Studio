@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
+import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Code2, Table2 } from "lucide-react";
 import { api } from "./lib/api";
 import type { McpInfo, McpWrite, OpenDatabase, Schema } from "./lib/types";
-import { DB_EXTENSIONS, copyText, isDbPath, mcpConfigClaudeDesktopJson, mcpConfigJson } from "./lib/format";
+import { DB_EXTENSIONS, copyText, dirname, isDbPath, mcpConfigClaudeDesktopJson, mcpConfigJson } from "./lib/format";
 import { useToasts } from "./hooks/useToasts";
 import { useDragResize } from "./hooks/useDragResize";
 import { Toolbar } from "./components/Toolbar";
@@ -98,9 +99,12 @@ export default function App() {
 
   const pickFiles = useCallback(async () => {
     try {
+      // Start next to the current database, else in the home folder.
+      const defaultPath = active ? dirname(active.path) : await homeDir().catch(() => undefined);
       const picked = await open({
         multiple: true,
         directory: false,
+        defaultPath: defaultPath || undefined,
         filters: [
           { name: "SQLite database", extensions: DB_EXTENSIONS },
           { name: "All files", extensions: ["*"] },
@@ -111,7 +115,7 @@ export default function App() {
     } catch (e) {
       push("error", (e as Error).message);
     }
-  }, [openPaths, push]);
+  }, [active, openPaths, push]);
 
   const activate = useCallback(
     (id: number) => {

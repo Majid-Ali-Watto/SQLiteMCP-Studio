@@ -79,6 +79,13 @@ export async function copyText(text: string): Promise<void> {
   }
 }
 
+/** Folder part of a file path (handles / and \\ separators). Empty string when there is none. */
+export function dirname(path: string): string {
+  const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (i < 0) return "";
+  return i === 0 ? path.slice(0, 1) : path.slice(0, i);
+}
+
 export const DB_EXTENSIONS = ["db", "sqlite", "sqlite3", "db3", "s3db"];
 
 export function isDbPath(path: string): boolean {

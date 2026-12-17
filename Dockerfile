@@ -1,6 +1,8 @@
-# Build and test toolchain for SQLiteMCP Studio (Tauri v2 + Rust + Node).
-# It is a development image: the app itself is a desktop program and is not run in a container,
-# except headlessly under Xvfb for the smoke test (see docker-compose.yml).
+# The one environment SQLiteMCP Studio is built, tested and run in (image name: sqlitemcp-dev).
+#
+# It holds only tools, no project code: Rust, Node, the WebKitGTK/GTK libraries Tauri needs, and
+# Xvfb for headless tests. The repository is bind-mounted into it at /work by docker-compose.yml,
+# so you rebuild the image only when this file changes (`make image`).
 FROM rust:1-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -16,6 +18,8 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 # Mount points for the named volumes in docker-compose.yml, writable by any uid.
-RUN mkdir -p /work/node_modules /cargo-home /target && chmod 777 /work /work/node_modules /cargo-home /target
+# /appdata holds the app's own data (MCP token, remembered per-database access).
+RUN mkdir -p /work/node_modules /cargo-home /target /appdata \
+ && chmod 777 /work /work/node_modules /cargo-home /target /appdata
 
 WORKDIR /work

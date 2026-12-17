@@ -18,6 +18,23 @@ fn configured_port() -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
+/// Reopens the databases that were open when the app last closed. Files that are gone are
+/// dropped from the remembered list.
+fn restore_open_databases(shared: &state::SharedState) {
+    let saved = state::lock(shared).saved_open_paths();
+    for path in saved {
+        match db::open(&path) {
+            Ok((conn, info)) => {
+                state::lock(shared).add_db(conn, info.path);
+            }
+            Err(e) => {
+                eprintln!("Could not reopen '{path}': {e}");
+                state::lock(shared).forget_open(&path);
+            }
+        }
+    }
+}
+
 /// `sqlitemcp-studio a.db b.db` opens those databases at startup.
 fn open_databases_from_args(shared: &state::SharedState) {
     for arg in std::env::args().skip(1).filter(|a| !a.starts_with('-')) {
@@ -40,8 +57,9 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             {
                 let mut s = state::lock(&shared);
-                s.set_access_store(state::AccessStore::load(data_dir.join("db-access.json")));
+                s.set_settings_store(state::SettingsStore::load(data_dir.join("db-access.json")));
             }
+            restore_open_databases(&shared);
             open_databases_from_args(&shared);
             let runtime = McpRuntime::init(&data_dir, configured_port())?;
             app.manage(runtime.clone());

@@ -1,83 +1,62 @@
-# SQLiteMCP Studio: common tasks. Run `make` for the list.
-#
-# Two ways to run things:
-#   make <target>          uses the Rust and Node toolchains installed on this machine
-#   make docker-<target>   uses the toolchain image from ./Dockerfile via docker compose
-#                          (nothing but Docker is needed; see docker-compose.yml)
+# SQLiteMCP Studio. Everything runs in Docker: the only thing you install is Docker (with Compose).
+# The toolchain image (sqlitemcp-dev, see Dockerfile) holds Rust, Node and the Tauri system
+# libraries; docker-compose.yml wires it to the repo and to your screen.
 
-MANIFEST := src-tauri/Cargo.toml
 # Containers write files into the repo as you, not as root.
 export LOCAL_UID := $(shell id -u)
 export LOCAL_GID := $(shell id -g)
-COMPOSE := docker compose
+RUN := docker compose run --rm
 
 .DEFAULT_GOAL := help
-.PHONY: help install dev build bundle test test-web test-rust lint fmt e2e clean \
-        docker-image docker-test docker-test-web docker-test-rust docker-lint docker-e2e docker-shell docker-clean
+.PHONY: help install image dev build bundle install-deb install-built-deb uninstall-deb test test-web test-rust lint fmt e2e shell clean
 
 help: ## Show this list
-	@awk -F":.*## " '/^[a-zA-Z0-9_-]+:.*## /{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk -F":.*## " '/^[a-zA-Z0-9_-]+:.*## /{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-##@ Local toolchain (needs Node, Rust and the Tauri system packages)
+install: ## One-time setup: build the toolchain image, install npm packages, download Rust crates
+	docker compose build
+	$(RUN) install
 
-install: ## Install npm dependencies (reproducible, from package-lock.json)
-	npm ci
+image: ## Rebuild the toolchain image (only needed after editing the Dockerfile)
+	docker compose build
 
-dev: ## Run the app with hot reload
-	npm run tauri dev
+dev: ## Run the app with hot reload; the window opens on your screen (DB_DIR=/path to limit file access)
+	$(RUN) dev
 
 build: ## Typecheck and bundle the frontend
-	npm run build
+	$(RUN) build
 
-bundle: ## Build the installable desktop app (tauri build)
-	npm run tauri build
+bundle: ## Build an installable Linux package (.deb) into ./out
+	$(RUN) bundle
+
+install-deb: bundle install-built-deb ## Build the .deb, then install it on this machine
+
+install-built-deb: ## Install the already built .deb from ./out (no rebuild; asks for sudo)
+	@ls ./out/*.deb >/dev/null 2>&1 || { echo "No .deb in ./out. Run 'make bundle' first."; exit 1; }
+	sudo apt install -y ./out/*.deb
+
+uninstall-deb: ## Remove the installed app from this machine (asks for sudo)
+	sudo apt remove -y sq-lite-mcp-studio
 
 test: test-web test-rust ## Run all tests
 
 test-web: ## Frontend: typecheck + vitest
-	npm run build
-	npm test
+	$(RUN) test-web
 
 test-rust: ## Backend: cargo test
-	@mkdir -p dist; [ -f dist/index.html ] || echo '<!doctype html>' > dist/index.html
-	cargo test --manifest-path $(MANIFEST)
+	$(RUN) test-rust
 
 lint: ## cargo fmt --check + clippy -D warnings
-	@mkdir -p dist; [ -f dist/index.html ] || echo '<!doctype html>' > dist/index.html
-	cargo fmt --manifest-path $(MANIFEST) --check
-	cargo clippy --manifest-path $(MANIFEST) --all-targets -- -D warnings
+	$(RUN) lint
 
 fmt: ## Format the Rust code
-	cargo fmt --manifest-path $(MANIFEST)
+	$(RUN) fmt
 
-e2e: build ## Build the app and drive its MCP server headless (needs Xvfb, python3, curl)
-	cargo build --manifest-path $(MANIFEST) --features tauri/custom-protocol
-	APP_BIN=src-tauri/target/debug/sqlitemcp-studio scripts/e2e-smoke.sh
+e2e: ## Run the real app headless and drive its MCP server over HTTP
+	$(RUN) e2e
 
-clean: ## Remove build output (dist, src-tauri/target)
-	rm -rf dist src-tauri/target
+shell: ## Open a shell in the toolchain container
+	$(RUN) shell
 
-##@ Docker (only Docker needed)
-
-docker-image: ## Build the toolchain image (sqlitemcp-dev)
-	$(COMPOSE) build shell
-
-docker-test: docker-test-rust docker-test-web ## Run all tests in containers
-
-docker-test-rust: ## Backend tests in a container
-	$(COMPOSE) run --rm rust-test
-
-docker-test-web: ## Frontend typecheck + tests in a container
-	$(COMPOSE) run --rm web-test
-
-docker-lint: ## fmt + clippy in a container
-	$(COMPOSE) run --rm rust-lint
-
-docker-e2e: ## Headless end-to-end smoke test in a container
-	$(COMPOSE) run --rm e2e
-
-docker-shell: ## Open a shell in the toolchain container
-	$(COMPOSE) run --rm shell
-
-docker-clean: ## Delete the cargo cache, build output and node_modules volumes
-	$(COMPOSE) down --volumes
+clean: ## Delete the cargo cache, build output, node_modules and app-data volumes
+	docker compose down --volumes --remove-orphans

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cellText,
+  dirname,
   formatBytes,
   isDbPath,
   mcpConfigClaudeDesktopJson,
@@ -69,6 +70,17 @@ describe("MCP config snippets", () => {
     const server = cfg.mcpServers["sqlite-viewer"];
     expect(server.command).toBe("npx");
     expect(server.args).toEqual(["mcp-remote", info.url, "--header", "Authorization: Bearer abc123"]);
+  });
+});
+
+describe("dirname", () => {
+  it.each([
+    ["/home/me/app/data.db", "/home/me/app"],
+    ["C:\\Users\\me\\data.db", "C:\\Users\\me"],
+    ["/data.db", "/"],
+    ["data.db", ""],
+  ])("%s -> %s", (path, expected) => {
+    expect(dirname(path)).toBe(expected);
   });
 });
 

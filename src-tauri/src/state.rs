@@ -1,5 +1,6 @@
 use crate::error::{AppError, AppResult};
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -29,7 +30,7 @@ pub struct AppState {
     next_id: u32,
     /// Master switch for the whole MCP server (per-database flags apply on top).
     pub mcp_enabled: bool,
-    access: AccessStore,
+    settings: SettingsStore,
 }
 
 impl Default for AppState {
@@ -38,14 +39,14 @@ impl Default for AppState {
             dbs: Vec::new(),
             next_id: 1,
             mcp_enabled: true,
-            access: AccessStore::default(),
+            settings: SettingsStore::default(),
         }
     }
 }
 
 impl AppState {
-    pub fn set_access_store(&mut self, store: AccessStore) {
-        self.access = store;
+    pub fn set_settings_store(&mut self, store: SettingsStore) {
+        self.settings = store;
     }
 
     /// Registers an open connection. Opening the same file twice returns the existing entry.
@@ -56,7 +57,8 @@ impl AppState {
         let id = self.next_id;
         self.next_id += 1;
         let alias = self.unique_alias(&path);
-        let mcp_exposed = self.access.get(&path).unwrap_or(DEFAULT_EXPOSED);
+        let mcp_exposed = self.settings.exposed(&path).unwrap_or(DEFAULT_EXPOSED);
+        let path_copy = path.clone();
         self.dbs.push(OpenDb {
             id,
             alias,
@@ -65,15 +67,28 @@ impl AppState {
             mcp_exposed,
             mcp_read_only: DEFAULT_READ_ONLY,
         });
+        self.settings.remember_open(&path_copy);
         id
     }
 
+    /// Paths that were open when the app last ran, in their original order.
+    pub fn saved_open_paths(&self) -> Vec<String> {
+        self.settings.open.clone()
+    }
+
+    /// Drops a path from the remembered list (for example, the file no longer exists).
+    pub fn forget_open(&mut self, path: &str) {
+        self.settings.forget_open(path);
+    }
+
     pub fn remove_db(&mut self, id: u32) -> AppResult<()> {
-        let before = self.dbs.len();
-        self.dbs.retain(|d| d.id != id);
-        if self.dbs.len() == before {
-            return Err(AppError::NoDatabase);
-        }
+        let index = self
+            .dbs
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or(AppError::NoDatabase)?;
+        let removed = self.dbs.remove(index);
+        self.settings.forget_open(&removed.path);
         Ok(())
     }
 
@@ -99,7 +114,7 @@ impl AppState {
             db.mcp_read_only = read_only;
             db.path.clone()
         };
-        self.access.set(&path, exposed)
+        self.settings.set_exposed(&path, exposed)
     }
 
     /// Picks the database an MCP call refers to. Databases that are not exposed do not exist
@@ -162,41 +177,96 @@ impl AppState {
     }
 }
 
-/// Remembers, per database file, whether the user exposed it to MCP clients.
-/// Only the exposure choice is stored; Read-Write is never persisted.
+/// What the app remembers between launches: which databases were open and, per file, whether
+/// the user exposed it to MCP clients. Read-Write is never stored.
 #[derive(Default)]
-pub struct AccessStore {
+pub struct SettingsStore {
     file: Option<PathBuf>,
     exposed: HashMap<String, bool>,
+    open: Vec<String>,
 }
 
-impl AccessStore {
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    exposed: HashMap<String, bool>,
+    #[serde(default)]
+    open: Vec<String>,
+}
+
+impl SettingsStore {
     pub fn load(file: PathBuf) -> Self {
-        let exposed = fs::read_to_string(&file)
+        let saved = fs::read_to_string(&file)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .map(parse_saved)
             .unwrap_or_default();
         Self {
             file: Some(file),
-            exposed,
+            exposed: saved.exposed,
+            open: saved.open,
         }
     }
 
-    pub fn get(&self, db_path: &str) -> Option<bool> {
+    pub fn exposed(&self, db_path: &str) -> Option<bool> {
         self.exposed.get(db_path).copied()
     }
 
-    pub fn set(&mut self, db_path: &str, exposed: bool) -> AppResult<()> {
+    pub fn set_exposed(&mut self, db_path: &str, exposed: bool) -> AppResult<()> {
         self.exposed.insert(db_path.to_string(), exposed);
-        if let Some(file) = &self.file {
-            if let Some(parent) = file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let text = serde_json::to_string_pretty(&self.exposed)
-                .map_err(|e| AppError::Invalid(format!("Cannot save MCP access settings: {e}")))?;
-            fs::write(file, text)?;
+        self.save()
+    }
+
+    pub fn remember_open(&mut self, db_path: &str) {
+        if !self.open.iter().any(|p| p == db_path) {
+            self.open.push(db_path.to_string());
+            self.save_quietly();
         }
+    }
+
+    pub fn forget_open(&mut self, db_path: &str) {
+        let before = self.open.len();
+        self.open.retain(|p| p != db_path);
+        if self.open.len() != before {
+            self.save_quietly();
+        }
+    }
+
+    fn save_quietly(&self) {
+        if let Err(e) = self.save() {
+            eprintln!("Could not save settings: {e}");
+        }
+    }
+
+    fn save(&self) -> AppResult<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&Saved {
+            exposed: self.exposed.clone(),
+            open: self.open.clone(),
+        })
+        .map_err(|e| AppError::Invalid(format!("Cannot save settings: {e}")))?;
+        fs::write(file, text)?;
         Ok(())
+    }
+}
+
+/// Reads the current format, or the first version of the file: a bare `{path: exposed}` map.
+fn parse_saved(value: serde_json::Value) -> Saved {
+    let current = value
+        .as_object()
+        .is_some_and(|o| o.contains_key("exposed") || o.contains_key("open"));
+    if current {
+        serde_json::from_value(value).unwrap_or_default()
+    } else {
+        Saved {
+            exposed: serde_json::from_value(value).unwrap_or_default(),
+            open: Vec::new(),
+        }
     }
 }
 
@@ -424,14 +494,14 @@ mod tests {
         let file = dir.path().join("db-access.json");
 
         let mut s = AppState::default();
-        s.set_access_store(AccessStore::load(file.clone()));
+        s.set_settings_store(SettingsStore::load(file.clone()));
         let a = s.add_db(mem(), "/p/a.db".into());
         let b = s.add_db(mem(), "/p/b.db".into());
         s.set_db_mcp(a, false, false).unwrap();
         s.set_db_mcp(b, true, false).unwrap();
 
         let mut fresh = AppState::default();
-        fresh.set_access_store(AccessStore::load(file));
+        fresh.set_settings_store(SettingsStore::load(file));
         let a2 = fresh.add_db(mem(), "/p/a.db".into());
         let b2 = fresh.add_db(mem(), "/p/b.db".into());
         let c2 = fresh.add_db(mem(), "/p/never-seen.db".into());
@@ -454,7 +524,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("db-access.json");
         fs::write(&file, "{ not json").unwrap();
-        let store = AccessStore::load(file);
-        assert_eq!(store.get("/p/a.db"), None);
+        let store = SettingsStore::load(file);
+        assert_eq!(store.exposed("/p/a.db"), None);
+        assert!(store.open.is_empty());
+    }
+
+    #[test]
+    fn open_databases_are_remembered_in_order_and_forgotten_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-access.json");
+
+        let mut s = AppState::default();
+        s.set_settings_store(SettingsStore::load(file.clone()));
+        let a = s.add_db(mem(), "/p/a.db".into());
+        s.add_db(mem(), "/p/b.db".into());
+        s.add_db(mem(), "/p/c.db".into());
+        s.add_db(mem(), "/p/b.db".into());
+        s.remove_db(a).unwrap();
+
+        let mut fresh = AppState::default();
+        fresh.set_settings_store(SettingsStore::load(file));
+        assert_eq!(fresh.saved_open_paths(), vec!["/p/b.db", "/p/c.db"]);
+        fresh.forget_open("/p/b.db");
+        assert_eq!(fresh.saved_open_paths(), vec!["/p/c.db"]);
+    }
+
+    #[test]
+    fn first_version_of_the_file_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-access.json");
+        fs::write(&file, r#"{"/p/secret.db": false}"#).unwrap();
+        let store = SettingsStore::load(file);
+        assert_eq!(store.exposed("/p/secret.db"), Some(false));
+        assert!(store.open.is_empty());
     }
 }

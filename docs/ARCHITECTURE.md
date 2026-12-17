@@ -42,7 +42,7 @@ pub type SharedState = Arc<std::sync::Mutex<AppState>>;
 - The lock is never held across an `.await`. MCP handlers do DB work inside `spawn_blocking`.
 - Any number of databases can be open. Opening a file that is already open returns the existing entry; closing drops (and closes) its connection.
 - **MCP access is per database, with the server master switch on top.** A call reaches a database only if the server is enabled *and* that database is exposed. Hidden databases are not listed and answer "Unknown database" (they are never revealed). Read-Write is per database.
-- Exposure is remembered per file path in `db-access.json` (app data dir) so an opt-out survives restarts; Read-Write is never stored. New files default to exposed + read-only (`DEFAULT_EXPOSED`, `DEFAULT_READ_ONLY` in `state.rs`).
+- `SettingsStore` (`db-access.json` in the app data dir) remembers which databases were open, in order, and reopens them at startup (files that no longer exist are dropped), plus the exposure per file path so an opt-out survives restarts. Read-Write is never stored. The first-version file format (a bare `{path: exposed}` map) is still read. New files default to exposed + read-only (`DEFAULT_EXPOSED`, `DEFAULT_READ_ONLY` in `state.rs`).
 - The MCP server stays bound while "disabled"; each request checks `mcp_enabled` and returns `503` if off.
 
 ## Backend modules (`src-tauri/src/`)
@@ -122,7 +122,7 @@ src/
 | Bind address | `127.0.0.1` | not configurable |
 | Token | random 32 bytes, hex | stored in the app data dir (`mcp-token`, mode 600) |
 | MCP server `enabled` | `true` | reset on every launch |
-| Per database: exposed / read-only | `true` / `true` | exposed is remembered per file path (`db-access.json`); read-only resets every launch |
+| Per database: exposed / read-only | `true` / `true` | exposed is remembered per file path (`db-access.json`); read-only resets every launch. The open list is remembered too |
 | CLI arguments | none | `sqlitemcp-studio a.db b.db` opens those files at startup |
 
 ## Key decisions

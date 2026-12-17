@@ -7,12 +7,33 @@ A cross-platform desktop SQLite viewer with a built-in [Model Context Protocol](
 ## Features
 
 - Open any number of `.db` / `.sqlite` files at once (file picker, drag-and-drop, or command-line arguments). SQLite is bundled, so nothing else needs installing.
-- **MCP access per database:** each open database can be Shared or Hidden from AI clients, and Read-Only or Read-Write, independently. Hidden databases are invisible to MCP clients. Your Hidden choice is remembered per file; Read-Write never is.
+- **MCP access per database:** each open database can be Shared or Hidden from AI clients, and Read-Only or Read-Write, independently. Hidden databases are invisible to MCP clients. Open databases are reopened when the app starts, and your Hidden choice is remembered per file; Read-Write never is.
 - Schema explorer: tables, views, columns, types, primary-key badges, foreign keys.
 - Data browser: virtualized grid, column sorting, pagination, cell inspector drawer (JSON/text).
 - SQL editor: CodeMirror with SQL highlighting, `Ctrl/Cmd+Enter` to run, execution time, error banner, results capped at 5,000 rows.
 - Embedded MCP server on `127.0.0.1:3333` (Streamable HTTP, bearer-token auth) with `list_tables`, `describe_table`, `read_query`, `write_query`.
 - Status bar: row count, SQLite version, MCP on/off, Read-Only / Read-Write toggle, "Copy MCP Config".
+
+## Quick start
+
+**Everything runs in Docker.** You do not install Rust, Node or any system library; only Docker with the Compose plugin. The desktop window opens on your own screen (Linux desktop, X11 or Wayland).
+
+```bash
+git clone https://github.com/Majid-Ali-Watto/SQLiteMCP-Studio.git
+cd SQLiteMCP-Studio
+make install   # one time: builds the toolchain image, installs npm packages, downloads Rust crates
+make dev       # runs the app with hot reload (the first build compiles Rust, so it takes a few minutes)
+```
+
+In the window: **Open Database** (or drag `.db` / `.sqlite` files in). The file picker opens in your home folder, or next to the database you already have open, and shows your own bookmarks. Because the app runs in a container, the picker can only see the folder shared with it: your home folder by default, or whatever you pass as `make dev DB_DIR=/path/to/projects` (files outside it, such as another drive, are not visible). Pick each database's access in the status bar (**Shared/Hidden**, **Read-Only/Read-Write**), click **Copy MCP Config**, and paste it into your AI client:
+
+- Claude Code: `claude mcp add --transport http sqlite-viewer http://127.0.0.1:3333/mcp --header "Authorization: Bearer <token>"` (the token is in the copied config).
+- Cursor: paste the copied JSON into its MCP settings.
+- Claude Desktop: use **Copy config for Claude Desktop** from the arrow next to the button.
+
+The container shares your network, so AI clients on your machine reach the MCP server at `127.0.0.1:3333`. Use `SQLITEMCP_PORT=4444 make dev` if 3333 is taken.
+
+Running the app window from Docker needs a Linux desktop. On macOS or Windows you can still build and test everything with `make test`, `make lint` and `make e2e`, but not show the window.
 
 ## Tech stack
 
@@ -22,40 +43,29 @@ A cross-platform desktop SQLite viewer with a built-in [Model Context Protocol](
 | Backend | Rust, `rusqlite` (`bundled`), `axum`, `tokio`, `serde_json` |
 | Frontend | React + TypeScript (Vite), Tailwind CSS, TanStack Table + Virtual, CodeMirror 6 (`@uiw/react-codemirror`, `@codemirror/lang-sql`), `lucide-react` |
 
-## Prerequisites
-
-- Node.js 20+ and npm
-- Rust (stable) via [rustup](https://rustup.rs)
-- Tauri v2 system dependencies. On Debian/Ubuntu:
-  ```bash
-  sudo apt install build-essential curl wget file libxdo-dev libssl-dev \
-    libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-  ```
-  macOS needs Xcode CLT; Windows needs the MSVC build tools and WebView2. See the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
-
 ## Development
 
-`make` lists every task. With the toolchain installed:
+`make help` lists everything. All of it runs in the `sqlitemcp-dev` toolchain image built from the [Dockerfile](Dockerfile) (Rust, Node, WebKitGTK and the other Tauri libraries, Xvfb for headless tests). It contains tools only, not the project: your checkout is mounted into it, and the Cargo cache, build output and `node_modules` live in Docker volumes, so the repo stays clean.
 
-```bash
-make install    # npm ci
-make dev        # run the app with hot reload
-make test       # frontend (vitest) + backend (cargo test)
-make lint       # cargo fmt --check + clippy -D warnings
-make bundle     # installable desktop app
-```
+| Command | What it does |
+|---|---|
+| `make install` | One-time setup: builds the image, installs npm packages, downloads Rust crates |
+| `make dev` | Runs the app with hot reload; the window opens on your screen |
+| `make test` | Frontend (vitest) and backend (cargo test) tests |
+| `make lint` | `cargo fmt --check` and `clippy -D warnings` |
+| `make e2e` | Starts the real app headless and drives its MCP server over HTTP |
+| `make build` | Typechecks and bundles the frontend |
+| `make bundle` | Builds an installable `.deb` into `./out` |
+| `make install-deb` | Builds the `.deb`, then installs it on this machine with `sudo apt install` (the only step that runs on the host) |
+| `make install-built-deb` | Installs the `.deb` already in `./out`, without rebuilding |
+| `make uninstall-deb` | Removes the installed app |
+| `make shell` | A shell inside the toolchain container |
+| `make image` | Rebuilds the image (only after editing the Dockerfile) |
+| `make clean` | Deletes the volumes (cargo cache, build output, node_modules, app data incl. the MCP token) |
 
-With only Docker installed (toolchain image from the [Dockerfile](Dockerfile), see [docker-compose.yml](docker-compose.yml)):
+Do not run `npm` or `cargo` on the host; the supported setup is the container. [docker-compose.yml](docker-compose.yml) explains how the window and network are wired.
 
-```bash
-make docker-test    # all tests        make docker-lint   # fmt + clippy
-make docker-e2e     # run the app headless and drive its MCP server over HTTP
-make docker-shell   # a shell inside the toolchain image
-```
-
-Open files at launch: `sqlitemcp-studio a.db b.db`.
-
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same checks on every push and pull request, plus backend tests on macOS and Windows.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same checks on every push and pull request. It also builds and tests natively on macOS and Windows runners, which Docker cannot reproduce.
 
 ## Connecting an AI client
 
