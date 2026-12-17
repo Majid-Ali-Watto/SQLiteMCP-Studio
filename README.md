@@ -2,16 +2,19 @@
 
 A cross-platform desktop SQLite viewer with a built-in [Model Context Protocol](https://modelcontextprotocol.io) server. You browse and edit a database in the UI while AI clients (Claude Code, Cursor, Claude Desktop) query the **same live connection** over MCP. When an AI client writes, the grid refreshes automatically.
 
-> **Status:** v0.1 implemented: backend, MCP server and UI are complete. 48 backend tests and 45 frontend tests pass, and CI also runs the real app headless and drives its MCP server (see [roadmap](docs/ROADMAP.md)).
+> **Status:** v0.1 implemented: backend, MCP server and UI are complete. 60 backend tests and 72 frontend tests pass, and CI also runs the real app headless and drives its MCP server (see [roadmap](docs/ROADMAP.md)).
 
 ## Features
 
 - Open any number of `.db` / `.sqlite` files at once (file picker, drag-and-drop, or command-line arguments). SQLite is bundled, so nothing else needs installing.
 - **MCP access per database:** each open database can be Shared or Hidden from AI clients, and Read-Only or Read-Write, independently. Hidden databases are invisible to MCP clients. Open databases are reopened when the app starts, and your Hidden choice is remembered per file; Read-Write never is.
 - Schema explorer: tables, views, columns, types, primary-key badges, foreign keys.
-- Data browser: virtualized grid, column sorting, pagination, cell inspector drawer (JSON/text).
-- SQL editor: CodeMirror with SQL highlighting, `Ctrl/Cmd+Enter` to run, execution time, error banner, results capped at 5,000 rows.
+- Data browser: virtualized grid, column sorting, pagination, search across all columns, cell inspector drawer (JSON/text).
+- **Inline editing:** double-click a cell in a table that has a primary key, `Enter` saves, `Esc` cancels, a NULL button sets NULL. Views, tables without a primary key and BLOB cells are read-only.
+- Export a whole table or view, or the current SQL result, to CSV or JSON.
+- SQL editor: CodeMirror with SQL highlighting, `Ctrl/Cmd+Enter` to run, execution time, error banner, results capped at 5,000 rows, query history and named saved queries.
 - Embedded MCP server on `127.0.0.1:3333` (Streamable HTTP, bearer-token auth) with `list_tables`, `describe_table`, `read_query`, `write_query`.
+- Remembers page size, the last active database, the open tab, sidebar width, editor height, query history and saved queries between launches.
 - Status bar: row count, SQLite version, MCP on/off, Read-Only / Read-Write toggle, "Copy MCP Config".
 
 ## Quick start

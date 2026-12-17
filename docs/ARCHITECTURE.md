@@ -64,7 +64,10 @@ pub type SharedState = Arc<std::sync::Mutex<AppState>>;
 | `close_database(db_id)` | nothing |
 | `list_databases()` | all open databases, same shape (used on startup/reload and for CLI-opened files) |
 | `get_schema(db_id)` | tables/views/indexes; per table `table_info` columns and `foreign_key_list` |
-| `get_table_data(db_id, table, limit, offset, order_by?, order_dir?)` | `{ columns, rows, total_rows }` |
+| `get_table_data(db_id, table, limit, offset, order_by?, order_dir?, search?)` | `{ columns, rows, total_rows }`; with `search`, only rows where any column contains the text, and `total_rows` counts those |
+| `update_cell(db_id, table, key[], column, value?)` | nothing; sets one cell of a table row found by its primary key (`value` null = NULL) |
+| `export_table(db_id, table, path, format)` | rows written; streams the whole table/view to a `.csv` / `.json` file |
+| `export_rows(columns, rows, path, format)` | rows written; writes rows the UI already holds (SQL results) |
 | `run_sql_query(db_id, sql)` | `{ columns, rows, rows_affected, execution_time_ms, truncated }` |
 | `update_mcp_settings(enabled)` | master switch for the whole MCP server |
 | `set_database_mcp(db_id, exposed, read_only)` | the updated database entry; persists `exposed` for that path |
@@ -85,7 +88,7 @@ pub type SharedState = Arc<std::sync::Mutex<AppState>>;
 
 ## Data flow examples
 
-**Browse a table:** click table → `get_table_data` (validates name and `order_by` against schema, quotes identifiers, runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?`) → grid renders only visible rows.
+**Browse a table:** click table → `get_table_data` (validates name and `order_by` against schema, quotes identifiers, runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?`; a search adds `CAST(col AS TEXT) LIKE ? ESCAPE '\'` for every column, with `%`, `_` and `\` in the text taken literally) → grid renders only visible rows.
 
 **AI writes a row:** client `tools/call write_query {database, sql}` → auth + Host/Origin check → server enabled → the named database is resolved among *exposed* ones → its own `mcp_read_only` is checked → authorizer allows only INSERT/UPDATE/DELETE → executes → `db-updated` and `mcp-write` events (the latter carries the database name) → UI refetches the active database and shows a toast.
 

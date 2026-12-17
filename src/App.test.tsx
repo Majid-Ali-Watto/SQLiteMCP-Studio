@@ -47,6 +47,7 @@ const team = makeDb({ id: 2, alias: "team", file_name: "team.db", path: "/projec
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
   mocks.api.listDatabases.mockResolvedValue([]);
   mocks.api.getMcpInfo.mockResolvedValue(mcpInfo);
   mocks.api.getSchema.mockResolvedValue(schema);
@@ -55,6 +56,14 @@ beforeEach(() => {
 });
 
 describe("App", () => {
+  it("starts on the database that was active last time", async () => {
+    localStorage.setItem("sqlitemcp-studio.prefs", JSON.stringify({ lastActivePath: "/projects/team.db" }));
+    mocks.api.listDatabases.mockResolvedValue([main, team]);
+    render(<App />);
+    await waitFor(() => expect(mocks.api.getSchema).toHaveBeenCalledWith(2));
+    expect(mocks.api.getSchema).not.toHaveBeenCalledWith(1);
+  });
+
   it("starts empty and invites the user to open a database", async () => {
     render(<App />);
     expect(await screen.findByText(/Open one or more SQLite databases/)).toBeInTheDocument();
@@ -69,7 +78,7 @@ describe("App", () => {
     await userEvent.click(screen.getByText("Open Database"));
     expect((await screen.findAllByTitle("/projects/team.db")).length).toBeGreaterThan(0);
     expect(mocks.api.openDatabase).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(2, "users", 100, 0, undefined, undefined));
+    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(2, "users", 100, 0, undefined, undefined, undefined));
   });
 
   it("the file picker starts in the home folder, then next to the current database", async () => {
@@ -90,9 +99,9 @@ describe("App", () => {
   it("switching databases loads data from the chosen one", async () => {
     mocks.api.listDatabases.mockResolvedValue([main, team]);
     render(<App />);
-    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(1, "users", 100, 0, undefined, undefined));
+    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(1, "users", 100, 0, undefined, undefined, undefined));
     await userEvent.click(screen.getAllByTitle("/projects/team.db")[0]);
-    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(2, "users", 100, 0, undefined, undefined));
+    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenCalledWith(2, "users", 100, 0, undefined, undefined, undefined));
   });
 
   it("MCP switches act on the active database only", async () => {
@@ -118,7 +127,7 @@ describe("App", () => {
     await screen.findAllByTitle("/projects/main.db");
     await userEvent.click(screen.getByLabelText("Close main"));
     expect(mocks.api.closeDatabase).toHaveBeenCalledWith(1);
-    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenLastCalledWith(2, "users", 100, 0, undefined, undefined));
+    await waitFor(() => expect(mocks.api.getTableData).toHaveBeenLastCalledWith(2, "users", 100, 0, undefined, undefined, undefined));
     expect(screen.queryByLabelText("Close main")).not.toBeInTheDocument();
   });
 

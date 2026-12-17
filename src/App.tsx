@@ -8,6 +8,7 @@ import { api } from "./lib/api";
 import type { McpInfo, McpWrite, OpenDatabase, Schema } from "./lib/types";
 import { DB_EXTENSIONS, copyText, dirname, isDbPath, mcpConfigClaudeDesktopJson, mcpConfigJson } from "./lib/format";
 import { useToasts } from "./hooks/useToasts";
+import { getLastActivePath, getTab, setLastActivePath, setTab as saveTab, type Tab } from "./lib/prefs";
 import { useDragResize } from "./hooks/useDragResize";
 import { Toolbar } from "./components/Toolbar";
 import { DatabaseList } from "./components/DatabaseList";
@@ -17,8 +18,6 @@ import { SqlEditor } from "./components/SqlEditor";
 import { StatusBar } from "./components/StatusBar";
 import { Toasts } from "./components/Toasts";
 
-type Tab = "data" | "sql";
-
 const firstObject = (s: Schema): string | null => s.tables[0]?.name ?? s.views[0]?.name ?? null;
 
 export default function App() {
@@ -26,7 +25,7 @@ export default function App() {
   const [activeId, setActiveId] = useState<number | null>(null);
   const [schemas, setSchemas] = useState<Record<number, Schema>>({});
   const [selectedByDb, setSelectedByDb] = useState<Record<number, string | null>>({});
-  const [tab, setTab] = useState<Tab>("data");
+  const [tab, setTab] = useState<Tab>(getTab);
   const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -34,11 +33,19 @@ export default function App() {
   const [dataRows, setDataRows] = useState<number | null>(null);
   const [sqlRows, setSqlRows] = useState<Record<number, number | null>>({});
   const { toasts, push, dismiss } = useToasts();
-  const { size: sidebarWidth, onPointerDown: startSidebarDrag } = useDragResize(280, 180, 560, "x");
+  const { size: sidebarWidth, onPointerDown: startSidebarDrag } = useDragResize(280, 180, 560, "x", false, "sidebarWidth");
 
   const active = dbs.find((d) => d.id === activeId) ?? null;
   const schema = activeId !== null ? (schemas[activeId] ?? null) : null;
   const selected = activeId !== null ? (selectedByDb[activeId] ?? null) : null;
+  const selectedInfo = schema ? ([...schema.tables, ...schema.views].find((t) => t.name === selected) ?? null) : null;
+
+  useEffect(() => saveTab(tab), [tab]);
+
+  // Remember the active database so the next launch starts on it.
+  useEffect(() => {
+    if (active) setLastActivePath(active.path);
+  }, [active]);
 
   const refreshMcp = useCallback(async () => {
     try {
@@ -155,9 +162,10 @@ export default function App() {
       .listDatabases()
       .then(async (list) => {
         if (list.length === 0) return;
+        const start = list.find((d) => d.path === getLastActivePath()) ?? list[0];
         setDbs(list);
-        setActiveId(list[0].id);
-        await loadSchema(list[0].id);
+        setActiveId(start.id);
+        await loadSchema(start.id);
       })
       .catch(() => undefined);
   }, [loadSchema]);
@@ -331,7 +339,7 @@ export default function App() {
           )}
           {active !== null && (
             <div className={`min-h-0 flex-1 ${tab === "data" ? "" : "hidden"}`}>
-              <DataBrowser dbId={active.id} table={selected} refreshKey={refreshKey} onTotalRows={setDataRows} />
+              <DataBrowser dbId={active.id} table={selected} info={selectedInfo} refreshKey={refreshKey} onTotalRows={setDataRows} notify={push} />
             </div>
           )}
           {/* One editor per open database, all kept mounted so text and results survive switching. */}
@@ -342,6 +350,7 @@ export default function App() {
                 schema={schemas[db.id] ?? null}
                 onRowCount={(n) => setSqlRows((prev) => ({ ...prev, [db.id]: n }))}
                 onMutated={() => void refreshRef.current()}
+                notify={push}
               />
             </div>
           ))}

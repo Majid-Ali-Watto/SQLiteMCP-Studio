@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { McpInfo, OpenDatabase, QueryResult, Schema, SortDir, TableData } from "./types";
+import type { ExportFormat } from "./exportFile";
+import type { JsonValue, KeyPart, McpInfo, OpenDatabase, QueryResult, Schema, SortDir, TableData } from "./types";
 
 /** The only place that talks to the Rust backend. Errors are normalised to Error. */
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -22,6 +23,7 @@ export const api = {
     offset: number,
     orderBy?: string,
     orderDir?: SortDir,
+    search?: string,
   ) =>
     call<TableData>("get_table_data", {
       dbId,
@@ -30,8 +32,18 @@ export const api = {
       offset,
       orderBy: orderBy ?? null,
       orderDir: orderDir ?? null,
+      search: search ?? null,
     }),
   runSqlQuery: (dbId: number, sql: string) => call<QueryResult>("run_sql_query", { dbId, sql }),
+  /** Sets one cell of a row identified by its primary key. `value` null means NULL. */
+  updateCell: (dbId: number, table: string, key: KeyPart[], column: string, value: string | null) =>
+    call<void>("update_cell", { dbId, table, key, column, value }),
+  /** Writes a whole table or view to a file. Resolves to the number of rows written. */
+  exportTable: (dbId: number, table: string, path: string, format: ExportFormat) =>
+    call<number>("export_table", { dbId, table, path, format }),
+  /** Writes rows the UI already holds (SQL results) to a file. */
+  exportRows: (columns: string[], rows: JsonValue[][], path: string, format: ExportFormat) =>
+    call<number>("export_rows", { columns, rows, path, format }),
   /** Master switch for the whole MCP server. */
   setMcpEnabled: (enabled: boolean) => call<boolean>("update_mcp_settings", { enabled }),
   /** Per-database MCP access: shared with clients at all, and whether they may write. */

@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createColumnHelper, flexRender, getCoreRowModel, useReactTable } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp } from "lucide-react";
@@ -20,6 +20,53 @@ interface Props {
   onSort?: (column: string) => void;
   selected?: { rowIndex: number; column: string } | null;
   onCellClick?: (cell: CellSelection) => void;
+  /** Double-click a cell to edit it. Needs `onEditCell`; `null` as the value means NULL. */
+  editable?: boolean;
+  onEditCell?: (rowIndex: number, column: string, value: string | null) => Promise<void>;
+}
+
+const isBlob = (v: JsonValue) => typeof v === "string" && v.startsWith("<BLOB:");
+
+function CellEditor({
+  value,
+  onCommit,
+  onCancel,
+}: {
+  value: JsonValue;
+  onCommit: (value: string | null) => void;
+  onCancel: () => void;
+}) {
+  const original = value === null ? "" : cellText(value);
+  return (
+    <div className="flex h-full items-center gap-1">
+      <input
+        autoFocus
+        defaultValue={original}
+        placeholder={value === null ? "NULL" : undefined}
+        aria-label="Edit cell"
+        onFocus={(e) => e.currentTarget.select()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onCancel();
+          if (e.key === "Enter") {
+            const next = e.currentTarget.value;
+            if (next === original) onCancel();
+            else onCommit(next);
+          }
+        }}
+        onBlur={onCancel}
+        className="h-6 min-w-0 flex-1 rounded border border-sky-500 bg-zinc-950 px-1 text-zinc-100 outline-none"
+      />
+      <button
+        // Keep the input focused so the click is not swallowed by its blur handler.
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => (value === null ? onCancel() : onCommit(null))}
+        title="Set to NULL"
+        className="shrink-0 rounded border border-zinc-700 px-1 text-[10px] text-zinc-400 hover:bg-zinc-800"
+      >
+        NULL
+      </button>
+    </div>
+  );
 }
 
 function Cell({ value }: { value: JsonValue }) {
@@ -31,8 +78,27 @@ function Cell({ value }: { value: JsonValue }) {
   return <>{cellText(value)}</>;
 }
 
-export function DataGrid({ columns, rows, rowOffset = 0, sort, onSort, selected, onCellClick }: Props) {
+export function DataGrid({
+  columns,
+  rows,
+  rowOffset = 0,
+  sort,
+  onSort,
+  selected,
+  onCellClick,
+  editable = false,
+  onEditCell,
+}: Props) {
   const parentRef = useRef<HTMLDivElement>(null);
+  const [editing, setEditing] = useState<{ rowIndex: number; column: string } | null>(null);
+
+  // New data (another page, a reload after saving) ends any edit in progress.
+  useEffect(() => setEditing(null), [rows]);
+
+  const commit = async (rowIndex: number, column: string, value: string | null) => {
+    setEditing(null);
+    await onEditCell?.(rowIndex, column, value);
+  };
 
   const tableColumns = useMemo(
     () =>
@@ -122,18 +188,32 @@ export function DataGrid({ columns, rows, rowOffset = 0, sort, onSort, selected,
                   {row.getVisibleCells().map((cell, ci) => {
                     const name = columns[ci];
                     const isSel = selected?.rowIndex === vi.index && selected.column === name;
+                    const isEditing = editing?.rowIndex === vi.index && editing.column === name;
                     return (
                       <div
                         key={cell.id}
                         onClick={() =>
                           onCellClick?.({ column: name, value: row.original[ci], rowIndex: vi.index })
                         }
+                        onDoubleClick={() => {
+                          if (editable && onEditCell && !isBlob(row.original[ci])) {
+                            setEditing({ rowIndex: vi.index, column: name });
+                          }
+                        }}
                         className={`shrink-0 cursor-default truncate border-r border-zinc-900 px-2 leading-7 ${
                           isSel ? "bg-sky-900/60 outline outline-1 -outline-offset-1 outline-sky-500" : ""
                         }`}
                         style={{ width: COL_W }}
                       >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        {isEditing ? (
+                          <CellEditor
+                            value={row.original[ci]}
+                            onCommit={(v) => void commit(vi.index, name, v)}
+                            onCancel={() => setEditing(null)}
+                          />
+                        ) : (
+                          flexRender(cell.column.columnDef.cell, cell.getContext())
+                        )}
                       </div>
                     );
                   })}

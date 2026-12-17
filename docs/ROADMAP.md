@@ -48,12 +48,17 @@ Build order: backend first and testable without a UI, then the MCP server (verif
 - App icons, `tauri build` bundles for Linux (deb/AppImage), macOS, Windows; CI build matrix.
 - Manual test on at least Linux and one other OS.
 
-## Later (not in v1)
+## Phase 7: Beyond the MVP ✅ done
+- Open databases are reopened at startup.
+- Search across all columns of a table.
+- Export a table or SQL result to CSV/JSON.
+- Query history (last 50, local storage) and persisted preferences (page size, last active database, open tab, sidebar width, editor height), never the Read-Write flag.
+- Inline cell editing (tables with a primary key) and saved named queries.
+
+## Later
 - Separate read connection (WAL) so long UI queries don't block MCP.
-- Edit cells inline in the grid.
-- Export results to CSV/JSON.
-- Query history and saved queries.
-- Persisted preferences (page size, last file, sidebar width), never the Read-Write flag.
+- Editing tables without a primary key (via `rowid`), multi-line/long text editing in the cell inspector, undo of the last edit.
+- Saved queries per database.
 
 ## Acceptance checklist for v1
 - [x] Every item in the original spec implemented; no `TODO`/placeholders.

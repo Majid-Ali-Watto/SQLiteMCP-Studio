@@ -1,7 +1,8 @@
 //! Thin `#[tauri::command]` wrappers. Blocking SQLite work runs off the async runtime.
 
-use crate::db::{self, DbInfo, QueryResult, Schema, TableData};
+use crate::db::{self, DbInfo, KeyPart, QueryResult, Schema, TableData};
 use crate::error::{AppError, AppResult};
+use crate::export::{self, Format};
 use crate::state::{lock, AppState, McpRuntime, McpStatus, OpenDb, SharedState};
 use serde::Serialize;
 use tauri::State;
@@ -73,6 +74,7 @@ pub async fn get_schema(state: State<'_, SharedState>, db_id: u32) -> AppResult<
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // one flat argument per JS parameter
 pub async fn get_table_data(
     state: State<'_, SharedState>,
     db_id: u32,
@@ -81,6 +83,7 @@ pub async fn get_table_data(
     offset: usize,
     order_by: Option<String>,
     order_dir: Option<String>,
+    search: Option<String>,
 ) -> AppResult<TableData> {
     with_state(&state, move |s| {
         db::get_table_data(
@@ -90,6 +93,7 @@ pub async fn get_table_data(
             offset,
             order_by.as_deref(),
             order_dir.as_deref(),
+            search.as_deref(),
         )
     })
     .await
@@ -102,6 +106,54 @@ pub async fn run_sql_query(
     sql: String,
 ) -> AppResult<QueryResult> {
     with_state(&state, move |s| db::run_sql(&s.db(db_id)?.conn, &sql)).await
+}
+
+/// Changes one cell of a table row that has a primary key. `value` of `None` means NULL.
+#[tauri::command]
+pub async fn update_cell(
+    state: State<'_, SharedState>,
+    db_id: u32,
+    table: String,
+    key: Vec<KeyPart>,
+    column: String,
+    value: Option<String>,
+) -> AppResult<()> {
+    with_state(&state, move |s| {
+        db::update_cell(&s.db(db_id)?.conn, &table, &key, &column, value.as_deref())
+    })
+    .await
+}
+
+/// Writes a whole table or view to a CSV/JSON file chosen in the save dialog.
+#[tauri::command]
+pub async fn export_table(
+    state: State<'_, SharedState>,
+    db_id: u32,
+    table: String,
+    path: String,
+    format: Format,
+) -> AppResult<usize> {
+    with_state(&state, move |s| {
+        db::export_table(&s.db(db_id)?.conn, &table, &path, format)
+    })
+    .await
+}
+
+/// Writes rows the UI already shows (SQL editor results) to a CSV/JSON file.
+#[tauri::command]
+pub async fn export_rows(
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    path: String,
+    format: Format,
+) -> AppResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export::write_file(&path, format, &columns, |w| {
+            rows.iter().try_for_each(|r| w.write_row(r))
+        })
+    })
+    .await
+    .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))?
 }
 
 /// Master switch for the whole MCP server.

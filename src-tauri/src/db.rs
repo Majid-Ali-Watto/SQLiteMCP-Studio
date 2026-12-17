@@ -2,12 +2,13 @@
 //! AI clients behave identically.
 
 use crate::error::{AppError, AppResult};
+use crate::export::{self, Format};
 use fallible_iterator::FallibleIterator;
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Statement};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -363,12 +364,31 @@ pub fn get_table_data(
     offset: usize,
     order_by: Option<&str>,
     order_dir: Option<&str>,
+    search: Option<&str>,
 ) -> AppResult<TableData> {
     let (canonical, _) = resolve_object(conn, table)?;
     let quoted = quote_ident(&canonical);
     let columns = table_columns(conn, &canonical)?;
 
-    let mut sql = format!("SELECT * FROM {quoted}");
+    // Rows where any column contains the text. Column names come from table_info and are quoted;
+    // the text itself is a bound parameter.
+    let pattern = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(like_pattern);
+    let filter = if pattern.is_some() {
+        let tests: Vec<String> = columns
+            .iter()
+            .map(|c| format!("CAST({} AS TEXT) LIKE ?1 ESCAPE '\\'", quote_ident(&c.name)))
+            .collect();
+        format!(" WHERE {}", tests.join(" OR "))
+    } else {
+        String::new()
+    };
+    let bound: Vec<&dyn rusqlite::ToSql> =
+        pattern.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+
+    let mut sql = format!("SELECT * FROM {quoted}{filter}");
     if let Some(col) = order_by.filter(|c| !c.is_empty()) {
         let col = columns
             .iter()
@@ -386,13 +406,18 @@ pub fn get_table_data(
         };
         sql.push_str(&format!(" ORDER BY {} {dir}", quote_ident(&col.name)));
     }
-    sql.push_str(" LIMIT ?1 OFFSET ?2");
+    let (limit_param, offset_param) = (bound.len() + 1, bound.len() + 2);
+    sql.push_str(&format!(" LIMIT ?{limit_param} OFFSET ?{offset_param}"));
 
     let limit = limit.clamp(1, MAX_PAGE_SIZE);
     let mut stmt = conn.prepare(&sql)?;
     let column_names: Vec<String> = stmt.column_names().map(String::from).collect();
     let n = column_names.len();
-    let mut rows_iter = stmt.query([limit as i64, offset as i64])?;
+    let (limit, offset) = (limit as i64, offset as i64);
+    let mut params = bound.clone();
+    params.push(&limit);
+    params.push(&offset);
+    let mut rows_iter = stmt.query(params.as_slice())?;
     let mut rows = Vec::new();
     while let Some(row) = rows_iter.next()? {
         let mut r = Vec::with_capacity(n);
@@ -402,13 +427,176 @@ pub fn get_table_data(
         rows.push(r);
     }
 
-    let total_rows: i64 =
-        conn.query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |r| r.get(0))?;
+    let total_rows: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM {quoted}{filter}"),
+        bound.as_slice(),
+        |r| r.get(0),
+    )?;
 
     Ok(TableData {
         columns: column_names,
         rows,
         total_rows,
+    })
+}
+
+/// One primary-key column and the value that identifies the row being edited.
+#[derive(Debug, Clone, Deserialize)]
+pub struct KeyPart {
+    pub column: String,
+    pub value: Value,
+}
+
+fn json_to_sql(v: &Value) -> AppResult<rusqlite::types::Value> {
+    use rusqlite::types::Value as Sql;
+    match v {
+        Value::Null => Ok(Sql::Null),
+        Value::String(s) => Ok(Sql::Text(s.clone())),
+        Value::Number(n) => Ok(n
+            .as_i64()
+            .map(Sql::Integer)
+            .or_else(|| n.as_f64().map(Sql::Real))
+            .unwrap_or(Sql::Null)),
+        _ => Err(AppError::Invalid("Unsupported key value".into())),
+    }
+}
+
+/// Sets one cell of one row. The row is found by the table's primary key, which is checked
+/// against the table itself (not trusted from the caller). `value` is bound as text (`None` is
+/// NULL) and SQLite applies the column's affinity, exactly as an `INSERT` would. Exactly one
+/// row must match, BLOB cells are never overwritten, and a failure changes nothing.
+pub fn update_cell(
+    conn: &Connection,
+    table: &str,
+    key: &[KeyPart],
+    column: &str,
+    value: Option<&str>,
+) -> AppResult<()> {
+    let (canonical, kind) = resolve_object(conn, table)?;
+    if kind != "table" {
+        return Err(AppError::Invalid("Views cannot be edited".into()));
+    }
+    let columns = table_columns(conn, &canonical)?;
+    let target = columns
+        .iter()
+        .find(|c| c.name == column)
+        .ok_or_else(|| AppError::Invalid(format!("Unknown column: '{column}'")))?;
+    let mut pk: Vec<&ColumnInfo> = columns.iter().filter(|c| c.pk > 0).collect();
+    if pk.is_empty() {
+        return Err(AppError::Invalid(format!(
+            "'{canonical}' has no primary key, so its rows cannot be edited safely"
+        )));
+    }
+    pk.sort_by_key(|c| c.pk);
+    if key.len() != pk.len() {
+        return Err(AppError::Invalid(
+            "The row key must list every primary-key column".into(),
+        ));
+    }
+    let mut key_params = Vec::with_capacity(pk.len());
+    for c in &pk {
+        let part = key
+            .iter()
+            .find(|k| k.column == c.name)
+            .ok_or_else(|| AppError::Invalid(format!("Missing key value for '{}'", c.name)))?;
+        key_params.push(json_to_sql(&part.value)?);
+    }
+
+    let quoted = quote_ident(&canonical);
+    let col = quote_ident(&target.name);
+    let condition = pk
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{} IS ?{}", quote_ident(&c.name), i + 1))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let n = pk.len();
+
+    conn.execute_batch("SAVEPOINT cell_edit")?;
+    let outcome = (|| -> AppResult<()> {
+        let key_refs: Vec<&dyn rusqlite::ToSql> = key_params
+            .iter()
+            .map(|p| p as &dyn rusqlite::ToSql)
+            .collect();
+        let types = conn
+            .prepare(&format!(
+                "SELECT typeof({col}) FROM {quoted} WHERE {condition}"
+            ))?
+            .query_map(key_refs.as_slice(), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        match types.as_slice() {
+            [] => {
+                return Err(AppError::Invalid(
+                    "The row was not found. It may have been changed or deleted; refresh and try again."
+                        .into(),
+                ))
+            }
+            [t] if t == "blob" => {
+                return Err(AppError::Invalid("BLOB cells cannot be edited".into()))
+            }
+            [_] => {}
+            _ => {
+                return Err(AppError::Invalid(
+                    "The key matches more than one row; nothing was changed".into(),
+                ))
+            }
+        }
+        let new_value = match value {
+            Some(v) => rusqlite::types::Value::Text(v.to_string()),
+            None => rusqlite::types::Value::Null,
+        };
+        let mut params: Vec<&dyn rusqlite::ToSql> = key_refs;
+        params.push(&new_value);
+        conn.execute(
+            &format!("UPDATE {quoted} SET {col} = ?{} WHERE {condition}", n + 1),
+            params.as_slice(),
+        )?;
+        Ok(())
+    })();
+    match &outcome {
+        Ok(()) => conn.execute_batch("RELEASE cell_edit")?,
+        Err(_) => conn.execute_batch("ROLLBACK TO cell_edit; RELEASE cell_edit")?,
+    }
+    outcome
+}
+
+/// `%text%` for LIKE, with the wildcard characters in the text taken literally.
+fn like_pattern(text: &str) -> String {
+    let mut p = String::with_capacity(text.len() + 2);
+    p.push('%');
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            p.push('\\');
+        }
+        p.push(c);
+    }
+    p.push('%');
+    p
+}
+
+/// Writes every row of a table or view to a CSV or JSON file. Returns the row count.
+pub fn export_table(
+    conn: &Connection,
+    table: &str,
+    path: &str,
+    format: Format,
+) -> AppResult<usize> {
+    let (canonical, _) = resolve_object(conn, table)?;
+    let columns: Vec<String> = table_columns(conn, &canonical)?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    export::write_file(path, format, &columns, |writer| {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {}", quote_ident(&canonical)))?;
+        let n = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let values = (0..n)
+                .map(|i| row.get_ref(i).map(value_to_json))
+                .collect::<Result<Vec<_>, _>>()?;
+            writer.write_row(&values)?;
+        }
+        Ok(())
     })
 }
 
@@ -791,7 +979,7 @@ mod tests {
     #[test]
     fn converts_all_value_types() {
         let conn = fixture();
-        let d = get_table_data(&conn, "users", 10, 0, Some("id"), None).unwrap();
+        let d = get_table_data(&conn, "users", 10, 0, Some("id"), None, None).unwrap();
         assert_eq!(d.total_rows, 3);
         assert_eq!(d.rows[0][1], Value::from("ann"));
         assert_eq!(d.rows[0][2], Value::from(1.5));
@@ -816,30 +1004,40 @@ mod tests {
     #[test]
     fn pagination_and_sorting() {
         let conn = fixture();
-        let d = get_table_data(&conn, "users", 2, 1, Some("name"), Some("desc")).unwrap();
+        let d = get_table_data(&conn, "users", 2, 1, Some("name"), Some("desc"), None).unwrap();
         assert_eq!(d.total_rows, 3);
         assert_eq!(d.rows.len(), 2);
         assert_eq!(d.rows[0][1], Value::from("bob"));
         assert_eq!(d.rows[1][1], Value::from("ann"));
-        let v = get_table_data(&conn, "big_orders", 10, 0, None, None).unwrap();
+        let v = get_table_data(&conn, "big_orders", 10, 0, None, None, None).unwrap();
         assert_eq!(v.total_rows, 2);
     }
 
     #[test]
     fn table_data_rejects_injection() {
         let conn = fixture();
-        assert!(get_table_data(&conn, "users; DROP TABLE users", 10, 0, None, None).is_err());
-        assert!(get_table_data(&conn, "users", 10, 0, Some("id; DROP TABLE users"), None).is_err());
+        assert!(get_table_data(&conn, "users; DROP TABLE users", 10, 0, None, None, None).is_err());
+        assert!(get_table_data(
+            &conn,
+            "users",
+            10,
+            0,
+            Some("id; DROP TABLE users"),
+            None,
+            None
+        )
+        .is_err());
         assert!(get_table_data(
             &conn,
             "users",
             10,
             0,
             Some("id"),
-            Some("ASC; DROP TABLE users")
+            Some("ASC; DROP TABLE users"),
+            None
         )
         .is_err());
-        assert!(get_table_data(&conn, "users", 10, 0, Some("\" OR 1=1 --"), None).is_err());
+        assert!(get_table_data(&conn, "users", 10, 0, Some("\" OR 1=1 --"), None, None).is_err());
         assert_eq!(
             list_objects(&conn).unwrap().len(),
             3,
@@ -1072,5 +1270,232 @@ mod tests {
         assert!(!has_limit_keyword("select /* limit */ * from t"));
         assert!(!has_limit_keyword("select unlimited from t"));
         assert!(has_limit_keyword("select 'it''s' from t limit 3"));
+    }
+
+    #[test]
+    fn search_filters_rows_across_all_columns_and_counts_matches() {
+        let conn = fixture();
+        let hit = |q: &str| get_table_data(&conn, "users", 10, 0, None, None, Some(q)).unwrap();
+        let d = hit("AN");
+        assert_eq!(d.total_rows, 1, "case-insensitive substring");
+        assert_eq!(d.rows[0][1], Value::from("ann"));
+        assert_eq!(hit("1.5").total_rows, 1, "numbers are searched as text");
+        assert_eq!(hit("x").total_rows, 3, "the default note column matches");
+        assert_eq!(hit("zzz").rows.len(), 0);
+        assert_eq!(hit("   ").total_rows, 3, "blank search means no filter");
+        // Paging and sorting still work on the filtered set.
+        let page =
+            get_table_data(&conn, "users", 1, 1, Some("name"), Some("desc"), Some("x")).unwrap();
+        assert_eq!((page.total_rows, page.rows.len()), (3, 1));
+        assert_eq!(page.rows[0][1], Value::from("bob"));
+    }
+
+    #[test]
+    fn search_treats_wildcards_and_quotes_literally() {
+        let conn = fixture();
+        conn.execute("INSERT INTO users (id, name) VALUES (9, '100%_sure\\')", [])
+            .unwrap();
+        let hit = |q: &str| {
+            get_table_data(&conn, "users", 10, 0, None, None, Some(q))
+                .unwrap()
+                .total_rows
+        };
+        assert_eq!(hit("%"), 1, "a lone % must not match everything");
+        assert_eq!(hit("_"), 1);
+        assert_eq!(hit("\\"), 1);
+        assert_eq!(hit("'; DROP TABLE users; --"), 0);
+        assert_eq!(list_objects(&conn).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn exports_a_whole_table_as_csv_and_json() {
+        let conn = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("users.csv");
+        let n = export_table(&conn, "USERS", csv.to_str().unwrap(), Format::Csv).unwrap();
+        assert_eq!(n, 3);
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert!(
+            text.starts_with("id,name,score,avatar,note\r\n1,ann,1.5,<BLOB: 2 bytes>,x\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("\r\n2,bob,,,x\r\n"), "{text}");
+
+        let json = dir.path().join("view.json");
+        export_table(&conn, "big_orders", json.to_str().unwrap(), Format::Json).unwrap();
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+        assert_eq!(parsed[0]["total"], Value::from(500));
+
+        let nope = dir.path().join("x.csv");
+        assert!(export_table(&conn, "nope", nope.to_str().unwrap(), Format::Csv).is_err());
+        assert!(!nope.exists());
+    }
+
+    fn key(column: &str, value: Value) -> Vec<KeyPart> {
+        vec![KeyPart {
+            column: column.into(),
+            value,
+        }]
+    }
+
+    fn cell(conn: &Connection, sql: &str) -> Value {
+        conn.query_row(sql, [], |r| Ok(value_to_json(r.get_ref(0)?)))
+            .unwrap()
+    }
+
+    #[test]
+    fn edits_one_cell_found_by_primary_key() {
+        let conn = fixture();
+        update_cell(
+            &conn,
+            "USERS",
+            &key("id", Value::from(2)),
+            "name",
+            Some("bobby"),
+        )
+        .unwrap();
+        assert_eq!(
+            cell(&conn, "SELECT name FROM users WHERE id=2"),
+            Value::from("bobby")
+        );
+        assert_eq!(
+            cell(&conn, "SELECT name FROM users WHERE id=1"),
+            Value::from("ann")
+        );
+
+        // Text typed into a REAL column is converted by SQLite, like an INSERT would.
+        update_cell(
+            &conn,
+            "users",
+            &key("id", Value::from(2)),
+            "score",
+            Some("4.5"),
+        )
+        .unwrap();
+        assert_eq!(
+            cell(&conn, "SELECT score FROM users WHERE id=2"),
+            Value::from(4.5)
+        );
+        update_cell(&conn, "users", &key("id", Value::from(1)), "score", None).unwrap();
+        assert_eq!(
+            cell(&conn, "SELECT score FROM users WHERE id=1"),
+            Value::Null
+        );
+        update_cell(&conn, "users", &key("id", Value::from(1)), "note", Some("")).unwrap();
+        assert_eq!(
+            cell(&conn, "SELECT note FROM users WHERE id=1"),
+            Value::from("")
+        );
+        // A big integer key arrives as a string and still finds its row.
+        conn.execute(
+            "INSERT INTO users (id, name) VALUES (9007199254740993, 'big')",
+            [],
+        )
+        .unwrap();
+        update_cell(
+            &conn,
+            "users",
+            &key("id", Value::from("9007199254740993")),
+            "name",
+            Some("huge"),
+        )
+        .unwrap();
+        assert_eq!(
+            cell(&conn, "SELECT name FROM users WHERE id=9007199254740993"),
+            Value::from("huge")
+        );
+    }
+
+    #[test]
+    fn composite_keys_must_be_complete() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE m (a INTEGER, b TEXT, v TEXT, PRIMARY KEY (b, a));
+             INSERT INTO m VALUES (1,'x','one'),(1,'y','two');",
+        )
+        .unwrap();
+        let both = vec![
+            KeyPart {
+                column: "a".into(),
+                value: Value::from(1),
+            },
+            KeyPart {
+                column: "b".into(),
+                value: Value::from("y"),
+            },
+        ];
+        update_cell(&conn, "m", &both, "v", Some("TWO")).unwrap();
+        assert_eq!(
+            cell(&conn, "SELECT v FROM m WHERE b='y'"),
+            Value::from("TWO")
+        );
+        assert_eq!(
+            cell(&conn, "SELECT v FROM m WHERE b='x'"),
+            Value::from("one")
+        );
+        assert!(update_cell(&conn, "m", &key("a", Value::from(1)), "v", Some("!")).is_err());
+        assert_eq!(
+            cell(&conn, "SELECT COUNT(*) FROM m WHERE v='!'"),
+            Value::from(0)
+        );
+    }
+
+    #[test]
+    fn refuses_what_cannot_be_edited_safely() {
+        let conn = fixture();
+        conn.execute_batch("CREATE TABLE nokey (a TEXT); INSERT INTO nokey VALUES ('x');")
+            .unwrap();
+        let k = key("id", Value::from(1));
+        let err = |t: &str, k: &[KeyPart], c: &str| {
+            update_cell(&conn, t, k, c, Some("z"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err("nokey", &key("a", Value::from("x")), "a").contains("no primary key"));
+        assert!(err("big_orders", &k, "total").contains("Views"));
+        assert!(err("users", &k, "avatar").contains("BLOB"));
+        assert!(err("users", &k, "nope").contains("Unknown column"));
+        assert!(err("users", &key("id", Value::from(99)), "name").contains("not found"));
+        assert!(err("users", &key("name", Value::from("ann")), "note").contains("Missing key"));
+        assert!(err("users", &k, "name\" = 'x' --").contains("Unknown column"));
+        assert!(err("users; DROP TABLE users", &k, "name").contains("Unknown table"));
+        assert!(update_cell(
+            &conn,
+            "users",
+            &key("id", serde_json::json!([1])),
+            "name",
+            None
+        )
+        .is_err());
+        assert_eq!(
+            cell(&conn, "SELECT name FROM users WHERE id=1"),
+            Value::from("ann")
+        );
+        assert_eq!(
+            cell(&conn, "SELECT COUNT(*) FROM nokey WHERE a='z'"),
+            Value::from(0)
+        );
+    }
+
+    #[test]
+    fn a_rejected_edit_changes_nothing_and_leaves_no_savepoint() {
+        let conn = fixture();
+        // name is NOT NULL.
+        assert!(update_cell(&conn, "users", &key("id", Value::from(1)), "name", None).is_err());
+        assert_eq!(
+            cell(&conn, "SELECT name FROM users WHERE id=1"),
+            Value::from("ann")
+        );
+        // The savepoint is gone, so a normal transaction still works afterwards.
+        conn.execute_batch("BEGIN; COMMIT;").unwrap();
+        update_cell(
+            &conn,
+            "users",
+            &key("id", Value::from(1)),
+            "name",
+            Some("anna"),
+        )
+        .unwrap();
     }
 }

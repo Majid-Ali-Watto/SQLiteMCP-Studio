@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod export;
 pub mod mcp;
 pub mod state;
 
@@ -83,6 +84,9 @@ pub fn run() {
             commands::get_schema,
             commands::get_table_data,
             commands::run_sql_query,
+            commands::update_cell,
+            commands::export_table,
+            commands::export_rows,
             commands::update_mcp_settings,
             commands::set_database_mcp,
             commands::get_mcp_info,

@@ -95,6 +95,12 @@ export interface McpWrite {
   rows_affected: number;
 }
 
+/** One primary-key column and its value, identifying the row being edited. */
+export interface KeyPart {
+  column: string;
+  value: JsonValue;
+}
+
 export type SortDir = "ASC" | "DESC";
 
 export interface Sort {
