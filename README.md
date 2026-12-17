@@ -17,7 +17,17 @@ A cross-platform desktop SQLite viewer with a built-in [Model Context Protocol](
 - Remembers page size, the last active database, the open tab, sidebar width, editor height, query history and saved queries between launches.
 - Status bar: row count, SQLite version, MCP on/off, Read-Only / Read-Write toggle, "Copy MCP Config".
 
-## Quick start
+## Download
+
+**Linux (Debian/Ubuntu, 64-bit):** download the `.deb` from the [latest release](https://github.com/Majid-Ali-Watto/SQLiteMCP-Studio/releases/latest) and install it:
+
+```bash
+sudo apt install ./sqlitemcp-studio_0.1.0_amd64.deb
+```
+
+Then start **SQLiteMCP Studio** from your application menu, or run `sqlitemcp-studio` (optionally with database files as arguments). To remove it: `sudo apt remove sq-lite-mcp-studio`. There are no macOS or Windows builds yet.
+
+## Quick start (build it yourself)
 
 **Everything runs in Docker.** You do not install Rust, Node or any system library; only Docker with the Compose plugin. The desktop window opens on your own screen (Linux desktop, X11 or Wayland).
 
