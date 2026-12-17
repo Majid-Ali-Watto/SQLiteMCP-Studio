@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SqlEditor } from "./SqlEditor";
@@ -12,8 +12,24 @@ vi.mock("../lib/api", () => ({ api: mocks.api }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: mocks.save, confirm: mocks.confirm }));
 // CodeMirror needs a real layout engine; a textarea stands in for it.
 vi.mock("@uiw/react-codemirror", () => ({
-  default: ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
-    <textarea aria-label="sql" value={value} onChange={(e) => onChange(e.target.value)} />
+  default: ({
+    value,
+    onChange,
+    onStatistics,
+  }: {
+    value: string;
+    onChange: (v: string) => void;
+    onStatistics?: (s: { selectionCode: string }) => void;
+  }) => (
+    <textarea
+      aria-label="sql"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onSelect={(e) => {
+        const t = e.currentTarget;
+        onStatistics?.({ selectionCode: t.value.slice(t.selectionStart, t.selectionEnd) });
+      }}
+    />
   ),
 }));
 
@@ -125,5 +141,23 @@ describe("SqlEditor", () => {
     await userEvent.click(await screen.findByLabelText("Delete saved query"));
     await waitFor(() => expect(mocks.confirm).toHaveBeenCalled());
     expect(screen.getByLabelText("Saved queries")).toBeInTheDocument();
+  });
+
+  it("runs only the selected statement when part of the text is selected", async () => {
+    renderEditor();
+    const box = screen.getByLabelText("sql") as HTMLTextAreaElement;
+    await userEvent.clear(box);
+    await userEvent.type(box, "SELECT 1; SELECT 2;");
+    expect(screen.getByText("Run")).toBeInTheDocument();
+
+    box.setSelectionRange(10, 19);
+    fireEvent.select(box);
+    await userEvent.click(await screen.findByText("Run selection"));
+    await waitFor(() => expect(mocks.api.runSqlQuery).toHaveBeenLastCalledWith(1, "SELECT 2;"));
+
+    box.setSelectionRange(0, 0);
+    fireEvent.select(box);
+    await userEvent.click(await screen.findByText("Run"));
+    await waitFor(() => expect(mocks.api.runSqlQuery).toHaveBeenLastCalledWith(1, "SELECT 1; SELECT 2;"));
   });
 });

@@ -33,17 +33,20 @@ export function SqlEditor({ dbId, schema, onRowCount, onMutated, notify }: Props
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [cell, setCell] = useState<CellSelection | null>(null);
+  // Text selected in the editor: when there is some, only that part runs.
+  const [selection, setSelection] = useState("");
   const [history, setHistory] = useState(getSqlHistory);
   const { size: editorHeight, onPointerDown } = useDragResize(220, 80, 600, "y", false, "sqlEditorHeight");
 
   const run = useCallback(async () => {
-    if (running || !text.trim()) return;
+    const sql = selection.trim() ? selection : text;
+    if (running || !sql.trim()) return;
     setRunning(true);
     setError(null);
     setCell(null);
     try {
-      const r = await api.runSqlQuery(dbId, text);
-      setHistory(addSqlHistory(text));
+      const r = await api.runSqlQuery(dbId, sql);
+      setHistory(addSqlHistory(sql));
       setResult(r);
       onRowCount(r.returns_rows ? r.rows.length : null);
       if (r.rows_affected > 0 || !r.returns_rows) onMutated();
@@ -54,7 +57,7 @@ export function SqlEditor({ dbId, schema, onRowCount, onMutated, notify }: Props
     } finally {
       setRunning(false);
     }
-  }, [dbId, running, text, onRowCount, onMutated]);
+  }, [dbId, running, selection, text, onRowCount, onMutated]);
 
   const exportResult = async (format: ExportFormat) => {
     if (!result?.returns_rows) return;
@@ -104,9 +107,9 @@ export function SqlEditor({ dbId, schema, onRowCount, onMutated, notify }: Props
           className="flex items-center gap-2 rounded-md bg-emerald-600 px-3 py-1 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
         >
           <Play size={14} />
-          {running ? "Running…" : "Run"}
+          {running ? "Running…" : selection.trim() ? "Run selection" : "Run"}
         </button>
-        <span className="text-xs text-zinc-500">Ctrl/Cmd + Enter</span>
+        <span className="text-xs text-zinc-500">Ctrl/Cmd + Enter{selection.trim() ? " runs the selection" : ""}</span>
         {history.length > 0 && (
           <label className="flex items-center gap-1 text-xs text-zinc-400">
             <History size={14} />
@@ -153,6 +156,7 @@ export function SqlEditor({ dbId, schema, onRowCount, onMutated, notify }: Props
         <CodeMirror
           value={text}
           onChange={setText}
+          onStatistics={(s) => setSelection(s.selectionCode)}
           height="100%"
           theme={oneDark}
           extensions={extensions}
