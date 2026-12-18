@@ -1,3 +1,4 @@
+pub mod background;
 pub mod commands;
 pub mod db;
 pub mod error;
@@ -52,7 +53,17 @@ pub fn run() {
     let shared = new_shared_state();
 
     tauri::Builder::default()
+        // A second launch (e.g. from the app menu) shows the running app instead of starting
+        // another server on the same port.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            background::show_main_window(app)
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![background::HIDDEN_ARG]),
+        ))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(background::on_window_event)
         .manage(shared.clone())
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
@@ -75,6 +86,11 @@ pub fn run() {
                 }),
             };
             tauri::async_runtime::spawn(mcp::serve(ctx));
+
+            background::setup_tray(app.handle())?;
+            if !background::started_hidden() {
+                background::show_main_window(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

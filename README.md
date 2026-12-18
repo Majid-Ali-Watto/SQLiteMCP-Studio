@@ -98,6 +98,8 @@ The app generates a random token on first launch. Click **Copy MCP Config** in t
 - **Claude Code / Cursor:** paste the snippet into the MCP config (URL + headers are supported natively).
 - **Claude Desktop:** it does not accept URL servers directly; the app offers a variant that uses `npx mcp-remote <url> --header "Authorization: Bearer <token>"`.
 
+The MCP server runs inside the app, so the app must be running. Closing the window only hides it: the app stays in the system tray and the server keeps answering. Use the tray menu to show the window, turn on **Start at login** (starts hidden), or **Quit** (stops the server). On GNOME the tray icon needs the AppIndicator extension; without it, launching the app again shows the window.
+
 One MCP server serves every database you have shared. With several shared, clients pass a `database` name (from the `list_databases` tool) to pick one. Each database starts Read-Only on every launch. See [docs/MCP.md](docs/MCP.md) for the tool reference.
 
 ## Security in one paragraph

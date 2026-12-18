@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "SQLiteMCP Studio",
+        "visible": false,
         "width": 1400,
         "height": 880,
         "minWidth": 960,

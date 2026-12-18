@@ -54,6 +54,7 @@ pub type SharedState = Arc<std::sync::Mutex<AppState>>;
 | `db.rs` | All SQLite logic: open, schema, paginated table data, run SQL, value conversion, identifier validation, read-only/write guards |
 | `commands.rs` | `#[tauri::command]` wrappers: lock state, call `db.rs`, map errors |
 | `mcp.rs` | axum router, auth/Origin middleware, JSON-RPC dispatch, tool implementations (calling `db.rs`) |
+| `background.rs` | Keeps the process (and MCP server) alive without a window: hide-on-close, tray menu (Show / Start at login / Quit), `--hidden` start |
 | `error.rs` | `AppError` (thiserror), `Serialize` as string |
 
 ### Tauri commands
@@ -126,7 +127,9 @@ src/
 | Token | random 32 bytes, hex | stored in the app data dir (`mcp-token`, mode 600) |
 | MCP server `enabled` | `true` | reset on every launch |
 | Per database: exposed / read-only | `true` / `true` | exposed is remembered per file path (`db-access.json`); read-only resets every launch. The open list is remembered too |
-| CLI arguments | none | `sqlitemcp-studio a.db b.db` opens those files at startup |
+| Background | on | closing the window hides it; the app keeps running in the tray and the MCP server stays up. Quit from the tray menu. A second launch shows the running window (single-instance) |
+| Start at login | off | tray menu toggle; the login entry runs the app with `--hidden` (no window) |
+| CLI arguments | none | `sqlitemcp-studio a.db b.db` opens those files at startup; `--hidden` starts without showing the window |
 
 ## Key decisions
 
