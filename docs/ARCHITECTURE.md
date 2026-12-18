@@ -3,79 +3,106 @@
 ## Overview
 
 ```
-┌──────────────────────── Tauri process ────────────────────────┐
-│                                                                │
-│  React UI (webview)  ──invoke──▶  Tauri commands ─┐            │
-│        ▲                                          ▼            │
-│        │ "db-updated" event            Arc<Mutex<AppState>>    │
-│        │                                          ▲            │
-│  app_handle.emit  ◀────────────  axum MCP server ─┘            │
-│                                   127.0.0.1:3333/mcp           │
-└────────────────────────────────────────────────▲───────────────┘
-                                                 │ HTTP + bearer token
+┌───────────────────────────── one process ──────────────────────────────┐
+│                                                                         │
+│  egui window (ui/)  ──Backend jobs──▶  Arc<Mutex<AppState>>  ◀──┐       │
+│        ▲                                (state/, domain/,       │       │
+│        │ UiEvent::McpWrite               drivers/)              │       │
+│        └──── Shell::notify ◀──────────── axum MCP server (mcp/) ┘       │
+│                                          127.0.0.1:3333/mcp             │
+│  shell/: tray (D-Bus), single instance, window lifecycle, autostart     │
+└────────────────────────────────────────────────────────▲────────────────┘
+                                                         │ HTTP + bearer token
                                    Claude Code / Cursor / Claude Desktop (via mcp-remote)
 ```
 
-The UI is rendered in Tauri's native webview (WebKitGTK / WebView2 / WKWebView). It is a desktop app, not a web app. The HTTP server exists only so external AI processes can reach the app.
+The UI is a native window drawn with egui on OpenGL: no webview, no JavaScript engine, no helper processes. The HTTP server exists only so external AI processes can reach the app.
 
 ## Shared state
 
 ```rust
 pub struct OpenDb {
     pub id: u32,
-    pub alias: String,        // unique name MCP clients use ("app", "app-2", ...)
-    pub path: String,
-    pub conn: rusqlite::Connection,
-    pub mcp_exposed: bool,    // visible to MCP clients at all (remembered per path)
-    pub mcp_read_only: bool,  // starts true; never remembered
+    pub alias: String,           // unique name MCP clients use ("app", "app-2", ...)
+    pub conn: Box<dyn Database>, // any engine; location() is the file path
+    pub mcp_exposed: bool,       // visible to MCP clients at all (remembered per location)
+    pub mcp_read_only: bool,     // starts true; never remembered
 }
 pub struct AppState {
-    pub dbs: Vec<OpenDb>,     // every open database
-    pub mcp_enabled: bool,    // master switch for the whole server, default true
-    /* private: next_id, AccessStore */
+    pub dbs: Vec<OpenDb>,        // every open database
+    /* private: next_id, SettingsStore */
 }
 pub type SharedState = Arc<std::sync::Mutex<AppState>>;
 ```
 
-- Created once in Tauri's `setup()`, registered with `app.manage(shared.clone())`, and cloned into the axum server task. Both sides operate on the same live connections.
-- `rusqlite::Connection` is `Send` but not `Sync`; the `Mutex` provides exclusive access. Installing the authorizer needs `&mut Connection`, which the lock provides.
-- The lock is never held across an `.await`. MCP handlers do DB work inside `spawn_blocking`.
+- Created once in `shell::run` and cloned into the UI's `Backend` and the axum server task. Both sides operate on the same live connections.
+- `Database` is `Send` but not `Sync`; the `Mutex` provides exclusive access, and every query method takes `&mut self` (most client libraries need it; SQLite's authorizer does).
+- The lock is never held across an `.await`. MCP handlers do DB work inside `spawn_blocking`; the UI does all DB work on blocking worker threads too (`ui/backend.rs` returns a `Job` polled each frame), so a slow query never freezes the window.
 - Any number of databases can be open. Opening a file that is already open returns the existing entry; closing drops (and closes) its connection.
 - **MCP access is per database, with the server master switch on top.** A call reaches a database only if the server is enabled *and* that database is exposed. Hidden databases are not listed and answer "Unknown database" (they are never revealed). Read-Write is per database.
-- `SettingsStore` (`db-access.json` in the app data dir) remembers which databases were open, in order, and reopens them at startup (files that no longer exist are dropped), plus the exposure per file path so an opt-out survives restarts. Read-Write is never stored. The first-version file format (a bare `{path: exposed}` map) is still read. New files default to exposed + read-only (`DEFAULT_EXPOSED`, `DEFAULT_READ_ONLY` in `state.rs`).
-- The MCP server stays bound while "disabled"; each request checks `mcp_enabled` and returns `503` if off.
+- `SettingsStore` (`db-access.json` in the app data dir) remembers which databases were open, in order, and reopens them at startup (files that no longer exist are dropped), plus the exposure per file path so an opt-out survives restarts. Read-Write is never stored. The first-version file format (a bare `{path: exposed}` map) is still read. New files default to exposed + read-only (`DEFAULT_EXPOSED`, `DEFAULT_READ_ONLY` in `state/mod.rs`).
+- The MCP master switch lives in `McpRuntime` (an atomic, readable without the state lock). The server stays bound while "disabled"; each request checks it and returns `503` if off.
 
-## Backend modules (`src-tauri/src/`)
+## Modules (`src/`)
 
-| File | Responsibility |
-|---|---|
-| `lib.rs` | `run()`: plugins, `setup()` (create state, load the access store, open CLI-argument databases, load/generate token, spawn axum), register commands |
-| `state.rs` | `AppState`/`OpenDb` (multi-database registry and MCP resolution), `AccessStore`, `McpRuntime` (port, token file, bind status) |
-| `db.rs` | All SQLite logic: open, schema, paginated table data, run SQL, value conversion, identifier validation, read-only/write guards |
-| `commands.rs` | `#[tauri::command]` wrappers: lock state, call `db.rs`, map errors |
-| `mcp.rs` | axum router, auth/Origin middleware, JSON-RPC dispatch, tool implementations (calling `db.rs`) |
-| `background.rs` | Keeps the process (and MCP server) alive without a window: hide-on-close, tray menu (Show / Start at login / Quit), `--hidden` start |
-| `error.rs` | `AppError` (thiserror), `Serialize` as string |
+Layered from the outside in; a layer only calls the ones below it.
 
-### Tauri commands
+```
+main.rs / lib.rs       binary entry; module list, re-exports shell::run
+shell/                 the desktop process
+                       mod.rs: startup, tokio runtime (2 workers), MCP task, window loop, Shell handle
+                       startup.rs: port from env, reopen remembered databases, CLI args, --hidden
+                       tray.rs: StatusNotifierItem tray over D-Bus (Show / Start at login / Quit), Linux
+                       single_instance.rs: Unix socket in $XDG_RUNTIME_DIR; a second launch shows the window
+                       autostart.rs: ~/.config/autostart entry (Linux)   paths.rs: app data dir   icon.rs
+ui/                    the window (people's front door)
+                       mod.rs: Context, run_window (eframe), theme      app.rs: root, routes events
+                       backend.rs: the only door to state/MCP runtime (background Jobs, file dialogs)
+                       workspace.rs: open dbs, active db, schemas, selection (no drawing)
+                       sidebar.rs  data_browser.rs  sql_editor.rs (+ sql_syntax.rs)  status_bar.rs
+                       grid.rs (virtualized, right-click menu)  inspector.rs  exporter.rs  row_form.rs (Add row)
+                       widgets.rs (toasts, Confirm, Prompt, ...)  format.rs
+                       prefs.rs: ui-prefs.json (+ one-time import of the old webview prefs)
+                       tests.rs: the real App driven headlessly against a temp-file database
+mcp/                   axum MCP server (AI front door; thin)
+                       mod.rs: router, serve, McpCtx      auth.rs: Host/Origin/token/master switch
+                       rpc.rs: JSON-RPC envelope           tools.rs: tool registry + handlers
+                       runtime.rs: port, token file, bind status, master switch    tests.rs: router end to end
+state/                 mod.rs: AppState / OpenDb registry, resolve_mcp_db
+                       settings.rs: db-access.json (open list, exposure per location)
+export.rs              CSV / JSON writers; export_table for any Database
+domain/                engine-independent: model.rs (Schema, TableData, QueryResult, ...),
+                       database.rs (the Database trait, Access, GuardOpts), limits.rs, value.rs (JSON rules)
+drivers/               mod.rs: open(location) / create(location) pick the engine
+  sqlite/              mod.rs: SqliteDatabase implements Database
+                       open.rs (open safely, 1 MiB page cache, file info)  schema.rs (catalog, quote_ident)
+                       browse.rs (pages, search, scan)   edit.rs (cell edit, insert row, delete row)
+                       manage.rs (rename/empty/drop, SQL templates, integrity check, optimize, vacuum)
+                       query.rs (editor SQL, value conversion)  guard.rs (MCP authorizer policy)
+error.rs               AppError (thiserror)
+```
 
-| Command | Returns |
-|---|---|
-| `open_database(path)` | `{ id, alias, file_name, file_size, sqlite_version, path, mcp_exposed, mcp_read_only }` (existing entry if already open) |
-| `close_database(db_id)` | nothing |
-| `list_databases()` | all open databases, same shape (used on startup/reload and for CLI-opened files) |
-| `get_schema(db_id)` | tables/views/indexes; per table `table_info` columns and `foreign_key_list` |
-| `get_table_data(db_id, table, limit, offset, order_by?, order_dir?, search?)` | `{ columns, rows, total_rows }`; with `search`, only rows where any column contains the text, and `total_rows` counts those |
-| `update_cell(db_id, table, key[], column, value?)` | nothing; sets one cell of a table row found by its primary key (`value` null = NULL) |
-| `export_table(db_id, table, path, format)` | rows written; streams the whole table/view to a `.csv` / `.json` file |
-| `export_rows(columns, rows, path, format)` | rows written; writes rows the UI already holds (SQL results) |
-| `run_sql_query(db_id, sql)` | `{ columns, rows, rows_affected, execution_time_ms, truncated }` |
-| `update_mcp_settings(enabled)` | master switch for the whole MCP server |
-| `set_database_mcp(db_id, exposed, read_only)` | the updated database entry; persists `exposed` for that path |
-| `get_mcp_info()` | `{ enabled, running, port, url, token, error? }` for the status bar and config snippet |
-| `regenerate_mcp_token()` | the new token |
+`ui` and `mcp` depend on `domain` and `state` only, never on a driver. All SQL lives in `drivers/<engine>/`.
 
-`run_sql_query` classifies a statement with `Statement::column_count() > 0` (SELECT, PRAGMA, EXPLAIN, `... RETURNING`) versus not (INSERT/UPDATE/DELETE/CREATE/DROP, reported via `rows_affected`). Rows are capped at 5,000; `truncated = true` if more existed.
+## Extending
+
+**Another database engine** (e.g. PostgreSQL):
+1. Add `drivers/<engine>/` with a type implementing `domain::Database`. Read the trait's contract: names validated against the engine's catalog and quoted, values bound, `run_guarded` enforced by the engine itself (read-only transaction / permissions / statement timeout), values converted with `domain::value`.
+2. Route to it in `drivers::open` (by URI scheme or file type).
+3. Return its name in `DbInfo.engine`. MCP tools, export and the UI need no change.
+4. Add its threat notes to `docs/SECURITY.md`.
+
+**An MCP tool:** add one `Tool` entry and its handler in `mcp/tools.rs`; reach databases only through `AppState::resolve_mcp_db`; document it in `docs/MCP.md`.
+
+**A context-menu action:** add a variant to the panel's event enum (`SidebarEvent`, `GridEvent`), draw the entry in that panel's menu function, and handle the event where its state lives (`app.rs` for confirmations and cross-panel actions). Schema changes and upkeep go through `Workspace::run_task`, which toasts the result and reloads the database. Destructive actions ask first with `Confirm`.
+
+**A UI feature:** a method on `ui/backend.rs` that runs the work as a `Job` (database work goes through the `Database` trait), state and logic in the panel's struct (or `workspace.rs` when it concerns the open databases), drawing in the panel's `show`. Panels do not call each other; `app.rs` composes them and routes their events.
+
+### UI ↔ backend
+
+The window never blocks on the database. `Backend` methods (`open_database`, `create_database`, `schema`, `table_data`, `run_sql`, `update_cell`, `insert_row`, `delete_row`, `snippet`, `rename_table`, `empty_table`, `drop_object`, `maintain`, `export_table`, `export_rows`, `set_database_mcp`, `reveal`, file dialogs) run on a worker thread and return a `Job`; the panel polls it each frame and the worker wakes the window when it finishes. `mcp_info`, `set_mcp_enabled` and `regenerate_mcp_token` touch only `McpRuntime` (no state lock).
+
+`run_sql` classifies a statement with `Statement::column_count() > 0` (SELECT, PRAGMA, EXPLAIN, `... RETURNING`) versus not (INSERT/UPDATE/DELETE/CREATE/DROP, reported via `rows_affected`). Rows are capped at 5,000; `truncated = true` if more existed.
 
 ### Value conversion
 
@@ -89,34 +116,18 @@ pub type SharedState = Arc<std::sync::Mutex<AppState>>;
 
 ## Data flow examples
 
-**Browse a table:** click table → `get_table_data` (validates name and `order_by` against schema, quotes identifiers, runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?`; a search adds `CAST(col AS TEXT) LIKE ? ESCAPE '\'` for every column, with `%`, `_` and `\` in the text taken literally) → grid renders only visible rows.
+**Browse a table:** click table → `Backend::table_data` → `Database::table_data` (validates name and `order_by` against schema, quotes identifiers, runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?`; a search adds `CAST(col AS TEXT) LIKE ? ESCAPE '\'` for every column, with `%`, `_` and `\` in the text taken literally) → grid renders only visible rows.
 
-**AI writes a row:** client `tools/call write_query {database, sql}` → auth + Host/Origin check → server enabled → the named database is resolved among *exposed* ones → its own `mcp_read_only` is checked → authorizer allows only INSERT/UPDATE/DELETE → executes → `db-updated` and `mcp-write` events (the latter carries the database name) → UI refetches the active database and shows a toast.
+**AI writes a row:** client `tools/call write_query {database, sql}` → auth + Host/Origin check → server enabled → the named database is resolved among *exposed* ones → its own `mcp_read_only` is checked → authorizer allows only INSERT/UPDATE/DELETE → executes → `on_write` → `Shell::notify(UiEvent::McpWrite)` (dropped if no window is open) → the window shows a toast and, after 150 ms of quiet, reloads the active database.
 
-## Frontend (`src/`)
+## Window and memory
 
-```
-src/
-  main.tsx, App.tsx
-  lib/api.ts          typed wrappers around invoke(); the only place invoke is called
-  lib/types.ts        shared TS types mirroring Rust structs
-  hooks/              useToasts, useDragResize
-  components/
-    Toolbar.tsx           open button (multi-select), active path, refresh, drag-and-drop zone
-    DatabaseList.tsx      open databases with their MCP access icon; switch / close
-    SchemaExplorer.tsx    collapsible Tables/Views tree for the active database, PK badges
-    DataBrowser.tsx       grid + pagination + sort
-    DataGrid.tsx          TanStack Table + react-virtual (shared by browser and SQL results)
-    CellInspector.tsx     right drawer; pretty-prints JSON, shows raw text
-    SqlEditor.tsx         CodeMirror, Ctrl/Cmd+Enter, time badge, error banner (one instance per open database)
-    StatusBar.tsx         row count, SQLite version
-    McpControls.tsx       server ON/OFF, active database's Shared/Hidden + Read-Only/Read-Write switches, Copy MCP Config
-```
-
-- Sorting is server-side (changes `ORDER BY`), pagination is `LIMIT/OFFSET`.
-- The SQL editor's result grid uses the same `DataGrid`.
-- Drag-and-drop uses Tauri's window drag-drop event (gives real file paths; the HTML5 drop event does not).
-- Layout: toolbar (top), sidebar (left, resizable), workspace (center, with inspector drawer on the right), status bar (bottom).
+- The window exists only while it is open. `shell::run` owns the main thread: it opens the window with `eframe::run_native` (`run_and_return`), and when the window closes it drops the UI (fonts, textures, widget state), calls `malloc_trim` so freed memory goes back to the OS, and waits for "show" from the tray or a second launch. On Linux the process keeps serving MCP from the tray; elsewhere closing the window quits.
+- A window failure (missing display libraries, a GPU driver error, even a panic) is caught: the process keeps serving MCP.
+- egui only repaints on input or when asked (`request_repaint_after` for debounces, toasts, a starting server), so an idle window uses no CPU.
+- The OpenGL driver stays loaded after the first window closes unless the driver supports `EGL_KHR_display_reference` (glutin then terminates the display); it is reused by the next window, so this does not grow.
+- The grid draws only visible rows and columns. Layout: toolbar (top), sidebar (left, resizable), tabs + workspace (center, inspector panel on the right), status bar (bottom). One SQL editor per open database, kept while it is open.
+- UI preferences (page size, last database, tab, pane sizes, query history, saved queries) are in `ui-prefs.json` in the app data dir. On first start it imports what the webview version kept in WebKit localStorage.
 
 ## Configuration
 
@@ -127,7 +138,9 @@ src/
 | Token | random 32 bytes, hex | stored in the app data dir (`mcp-token`, mode 600) |
 | MCP server `enabled` | `true` | reset on every launch |
 | Per database: exposed / read-only | `true` / `true` | exposed is remembered per file path (`db-access.json`); read-only resets every launch. The open list is remembered too |
-| Background | on | closing the window hides it; the app keeps running in the tray and the MCP server stays up. Quit from the tray menu. A second launch shows the running window (single-instance) |
+| Background | on (Linux) | closing the window destroys it; the app keeps running in the tray and the MCP server stays up. The tray or a second launch opens the window again; UI state reloads from the backend. Quit from the tray menu. A second launch shows the running window (single instance, socket in `$XDG_RUNTIME_DIR`). Without a tray (macOS, Windows) closing the window quits |
+| SQLite page cache | 1 MiB per open database | `PRAGMA cache_size = -1024` (SQLite's default is 2 MiB) |
+| Runtime threads | 2 async workers, up to 8 blocking | idle blocking threads exit after 5 s |
 | Start at login | off | tray menu toggle; the login entry runs the app with `--hidden` (no window) |
 | CLI arguments | none | `sqlitemcp-studio a.db b.db` opens those files at startup; `--hidden` starts without showing the window |
 

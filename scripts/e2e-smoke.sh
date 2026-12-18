@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end smoke test: launch the real app (under a virtual display) with two databases and
-# drive its MCP server over HTTP. Needs: python3, curl, Xvfb, and a built app binary.
+# End-to-end smoke test: launch the real app (window on a virtual display) with two databases
+# and drive its MCP server over HTTP. Needs: python3, curl, Xvfb, and a built app binary.
 #
-#   APP_BIN=path/to/sqlitemcp-studio scripts/e2e-smoke.sh
-#
-# Build the binary with the frontend embedded first:
-#   npm run build && cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+#   cargo build && APP_BIN=path/to/sqlitemcp-studio scripts/e2e-smoke.sh
 set -uo pipefail
 
-APP_BIN="${APP_BIN:-${CARGO_TARGET_DIR:-src-tauri/target}/debug/sqlitemcp-studio}"
+APP_BIN="${APP_BIN:-${CARGO_TARGET_DIR:-target}/debug/sqlitemcp-studio}"
 PORT="${SQLITEMCP_PORT:-38333}"
 [ -x "$APP_BIN" ] || { echo "app binary not found: $APP_BIN" >&2; exit 2; }
 
@@ -18,8 +15,8 @@ cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$WORK
 trap cleanup EXIT
 
 export XDG_DATA_HOME="$WORK/data" XDG_CONFIG_HOME="$WORK/config" XDG_CACHE_HOME="$WORK/cache" HOME="$WORK/home"
-export WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 SQLITEMCP_PORT="$PORT"
-mkdir -p "$XDG_DATA_HOME" "$HOME"
+export SQLITEMCP_PORT="$PORT" XDG_RUNTIME_DIR="$WORK/run"
+mkdir -p "$XDG_DATA_HOME" "$HOME" && mkdir -m 700 "$XDG_RUNTIME_DIR"
 
 # Two project databases; "hidden" has been opted out of MCP in a previous session.
 python3 - "$WORK" <<'PY'
@@ -59,6 +56,11 @@ tool() { # tool <name> <arguments-json> -> tool result text
     python3 -c 'import sys,json; r=json.load(sys.stdin)["result"]; print(("ERROR: " if r["isError"] else "")+r["content"][0]["text"])'
 }
 status() { curl -s -o /dev/null -w '%{http_code}' -X POST "$URL" -d '{}' -H 'Content-Type: application/json' "$@"; }
+
+echo "window"
+sleep 3  # the window opens after the MCP server is up
+expect_lacks "the window opened" "$(cat "$WORK/app.log")" "Cannot open the window"
+kill -0 "${PIDS[-1]}" 2>/dev/null && ok "the app is running" || fail "the app exited"
 
 echo "auth"
 expect_eq "no token is rejected" "$(status)" 401

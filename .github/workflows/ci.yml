@@ -13,45 +13,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  frontend:
-    name: Frontend (typecheck, build, tests)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
-
   rust:
-    name: Backend (fmt, clippy, tests)
+    name: Lint and tests (fmt, clippy, backend, MCP, UI logic)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      # tauri::generate_context! needs the frontend output folder to exist.
-      - name: Stub frontend output
-        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
 
   rust-cross-platform:
-    name: Backend tests (${{ matrix.os }})
+    name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -61,35 +37,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Stub frontend output
-        shell: bash
-        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo test
 
   e2e:
-    name: End-to-end smoke (headless app + MCP over HTTP)
+    name: End-to-end smoke (app on a virtual display + MCP over HTTP)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Tauri system dependencies and Xvfb
+      - name: Install Xvfb and the window's run-time libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev xvfb
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
+          sudo apt-get install -y --no-install-recommends xvfb \
+            libx11-6 libxcursor1 libxrandr2 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libgl1 libegl1 libgl1-mesa-dri
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: npm ci
-      - run: npm run build
-      - run: cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+      - run: cargo build
       - run: scripts/e2e-smoke.sh
         env:
-          APP_BIN: src-tauri/target/debug/sqlitemcp-studio
+          APP_BIN: target/debug/sqlitemcp-studio

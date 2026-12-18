@@ -48,11 +48,17 @@ Build order: backend first and testable without a UI, then the MCP server (verif
 - App icons, `tauri build` bundles for Linux (deb/AppImage), macOS, Windows; CI build matrix.
 - Manual test on at least Linux and one other OS.
 
+## Phase 6b: Native UI ✅ done
+- Tauri + React replaced by a native egui window in the same process as the MCP server: no webview or helper processes. Same features and texts; preferences and history imported from the webview version on first start.
+- Window built only while open; `malloc_trim` after close; 1 MiB SQLite page cache; 2 async runtime workers.
+- Measured on Linux (Intel Iris Xe, Wayland): tray only 10 MB RSS (was 438 MB, 60 MB after the Tauri tray fix), window open about 90 MB RSS / 32 MB private in one process (was about 400 MB plus three WebKit processes), after closing the window 84 MB / 28 MB (the GL driver stays loaded for the next window), 0% CPU when idle.
+- `.deb` via cargo-deb, same package name and file layout as before.
+
 ## Phase 7: Beyond the MVP ✅ done
 - Open databases are reopened at startup.
 - Search across all columns of a table.
 - Export a table or SQL result to CSV/JSON.
-- Query history (last 50, local storage) and persisted preferences (page size, last active database, open tab, sidebar width, editor height), never the Read-Write flag.
+- Query history (last 50) and persisted preferences (page size, last active database, open tab, sidebar width, editor height), never the Read-Write flag.
 - Inline cell editing (tables with a primary key) and saved named queries.
 
 ## Later
@@ -62,7 +68,7 @@ Build order: backend first and testable without a UI, then the MCP server (verif
 
 ## Acceptance checklist for v1
 - [x] Every item in the original spec implemented; no `TODO`/placeholders.
-- [x] `cargo clippy -D warnings`, `cargo test` (48 tests), `npm run build`, `npm test` (45 tests) pass.
+- [x] `cargo clippy -D warnings` and `cargo test` (90 tests, including the UI driven headlessly) pass.
 - [x] Threats in [SECURITY.md](SECURITY.md) covered by tests (auth, Host/Origin, read-only bypass attempts, injection, timeout, row caps).
 - [x] Verified over real HTTP against the running app (curl): auth, Host/Origin rejection, all four tools, Read-Only denial, Read-Write write with toast and grid refresh, DDL blocked.
 - [x] Headless e2e covers per-database access (a database hidden in an earlier session stays hidden).

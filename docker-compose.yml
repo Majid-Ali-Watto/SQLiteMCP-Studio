@@ -1,11 +1,12 @@
 # The only supported way to build, test and run SQLiteMCP Studio. Use the Makefile (`make help`).
 #
-# Everything runs in the toolchain image from ./Dockerfile. Cargo cache, build output, node_modules
-# and the app's own data live in named volumes, so the repository stays clean.
+# Everything runs in the toolchain image from ./Dockerfile. Cargo cache, build output and the
+# app's own data live in named volumes, so the repository stays clean.
 #
-# The desktop window is shown on your own screen by sharing the host's X11 socket (works on Linux
-# desktops, Wayland included, through XWayland). The container uses the host network so AI clients
-# on your machine reach the MCP server at http://127.0.0.1:3333.
+# The window is shown on your own screen through the host's X11 socket (works on Linux desktops,
+# Wayland included, through XWayland). The host's D-Bus session bus is shared so the tray icon and
+# the file dialogs (XDG desktop portal) work. The container uses the host network so AI clients on
+# your machine reach the MCP server at http://127.0.0.1:3333.
 name: sqlitemcp-studio
 
 x-toolchain: &toolchain
@@ -17,10 +18,8 @@ x-toolchain: &toolchain
     HOME: /tmp
     CARGO_HOME: /cargo-home
     CARGO_TARGET_DIR: /target
-    npm_config_cache: /tmp/npm
   volumes: &toolchain-volumes
     - .:/work
-    - node-modules:/work/node_modules
     - cargo-home:/cargo-home
     - cargo-target:/target
 
@@ -28,83 +27,71 @@ x-toolchain: &toolchain
 x-gui: &gui
   <<: *toolchain
   network_mode: host
+  # Ubuntu's AppArmor stops a confined container from talking to the host session bus, which
+  # the tray and the file dialogs (xdg portal) need. Dev only; the installed app is not affected.
+  security_opt:
+    - apparmor:unconfined
   environment:
     <<: *toolchain-env
-    # The file picker runs inside the container: make "home" your real home (or DB_DIR) so it opens
-    # on your own files and shows your bookmarks instead of the container's /tmp.
+    # The file dialog shows paths as the host sees them: make "home" your real home (or DB_DIR).
     HOME: "${DB_DIR:-${HOME}}"
-    XDG_CACHE_HOME: /tmp/cache
     DISPLAY: "${DISPLAY:-:0}"
     XAUTHORITY: "${XAUTHORITY:-/dev/null}"
-    GDK_BACKEND: x11
     XDG_DATA_HOME: /appdata
-    WEBKIT_DISABLE_DMABUF_RENDERER: "1"
-    WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+    # Private runtime dir: the dev app must not talk to an installed copy's single-instance socket.
+    XDG_RUNTIME_DIR: /tmp/runtime
+    DBUS_SESSION_BUS_ADDRESS: unix:path=/run/host-bus
     SQLITEMCP_PORT: "${SQLITEMCP_PORT:-3333}"
   volumes:
     - .:/work
-    - node-modules:/work/node_modules
     - cargo-home:/cargo-home
     - cargo-target:/target
     - app-data:/appdata
     - /tmp/.X11-unix:/tmp/.X11-unix
     - "${XAUTHORITY:-/dev/null}:${XAUTHORITY:-/dev/null}:ro"
-    # Your databases, at the same path as on the host, so the file picker shows them and
-    # remembered per-database MCP settings keep matching. The picker can only see this folder:
-    # narrow it with DB_DIR=/path/to/projects, widen it with DB_DIR=/ (not recommended).
+    - "${XDG_RUNTIME_DIR:-/run/user/1000}/bus:/run/host-bus"
+    # Your databases, at the same path as on the host, so remembered per-database MCP settings
+    # keep matching. Narrow it with DB_DIR=/path/to/projects.
     - "${DB_DIR:-${HOME}}:${DB_DIR:-${HOME}}"
 
 services:
   install:
     <<: *toolchain
-    command: >
-      sh -c "npm ci &&
-             mkdir -p dist && [ -f dist/index.html ] || echo '<!doctype html>' > dist/index.html;
-             cargo fetch --manifest-path src-tauri/Cargo.toml"
+    command: cargo fetch
 
   dev:
     <<: *gui
-    command: sh -c "[ -x node_modules/.bin/tauri ] || npm ci; npm run tauri dev"
+    command: sh -c "mkdir -p -m 700 /tmp/runtime && cargo run"
 
   build:
     <<: *toolchain
-    command: sh -c "[ -x node_modules/.bin/tsc ] || npm ci; npm run build"
+    # Release binary (slow: LTO) at /target/release/sqlitemcp-studio
+    command: cargo build --release
 
   bundle:
     <<: *toolchain
-    # Release build (slow: LTO). The .deb is copied to ./out
+    # Release build + .deb, copied to ./out
     command: >
-      sh -c "[ -x node_modules/.bin/tauri ] || npm ci;
-             npm run tauri build -- --bundles deb &&
-             mkdir -p out && cp /target/release/bundle/deb/*.deb out/"
+      sh -c "cargo deb --output /target/debian/ &&
+             mkdir -p out && cp /target/debian/*.deb out/"
 
   test-rust:
     <<: *toolchain
-    command: >
-      sh -c "mkdir -p dist && [ -f dist/index.html ] || echo '<!doctype html>' > dist/index.html;
-             cargo test --manifest-path src-tauri/Cargo.toml"
-
-  test-web:
-    <<: *toolchain
-    command: sh -c "npm ci && npm run build && npm test"
+    command: cargo test
 
   lint:
     <<: *toolchain
     command: >
-      sh -c "mkdir -p dist && [ -f dist/index.html ] || echo '<!doctype html>' > dist/index.html;
-             cargo fmt --manifest-path src-tauri/Cargo.toml --check &&
-             cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings"
+      sh -c "cargo fmt --check &&
+             cargo clippy --all-targets -- -D warnings"
 
   fmt:
     <<: *toolchain
-    command: cargo fmt --manifest-path src-tauri/Cargo.toml
+    command: cargo fmt
 
   e2e:
     <<: *toolchain
-    command: >
-      sh -c "npm ci && npm run build &&
-             cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol &&
-             scripts/e2e-smoke.sh"
+    command: sh -c "cargo build && scripts/e2e-smoke.sh"
 
   shell:
     <<: *toolchain
@@ -113,7 +100,6 @@ services:
     tty: true
 
 volumes:
-  node-modules:
   cargo-home:
   cargo-target:
   app-data:

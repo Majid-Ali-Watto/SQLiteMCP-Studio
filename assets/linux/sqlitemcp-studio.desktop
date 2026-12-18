@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=Development;
+Comment=SQLite viewer with an embedded MCP server
+Exec=sqlitemcp-studio
+StartupWMClass=sqlitemcp-studio
+Icon=sqlitemcp-studio
+Name=SQLiteMCP Studio
+Terminal=false
+Type=Application

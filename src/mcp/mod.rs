@@ -1,0 +1,73 @@
+//! Embedded MCP server: JSON-RPC 2.0 over Streamable HTTP (`POST /mcp`).
+//!
+//! - `auth`: Host / Origin / bearer-token / master-switch middleware
+//! - `rpc`: JSON-RPC envelope, batching, protocol methods
+//! - `tools`: the tool registry; one entry per tool
+//! - `runtime`: port, token and bind status
+
+mod auth;
+mod rpc;
+mod runtime;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+pub use runtime::{McpRuntime, McpStatus};
+
+use crate::state::SharedState;
+use axum::extract::DefaultBodyLimit;
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::json;
+use std::sync::Arc;
+
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Reported to the app after a successful `write_query`.
+#[derive(Debug, Clone, Serialize)]
+pub struct McpWrite {
+    pub database: String,
+    pub sql: String,
+    pub rows_affected: usize,
+}
+
+/// Everything a request handler needs. Cheap to clone.
+#[derive(Clone)]
+pub struct McpCtx {
+    pub state: SharedState,
+    pub runtime: McpRuntime,
+    pub on_write: Arc<dyn Fn(McpWrite) + Send + Sync>,
+}
+
+pub fn build_router(ctx: McpCtx) -> Router {
+    let protected = Router::new()
+        .route("/mcp", post(rpc::handle))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(ctx.clone(), auth::guard));
+    Router::new()
+        .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+        .merge(protected)
+        .with_state(ctx)
+}
+
+/// Binds the listener and serves until the process exits. Reports failures via `runtime.status`.
+pub async fn serve(ctx: McpCtx) {
+    let runtime = ctx.runtime.clone();
+    let addr = ("127.0.0.1", runtime.port);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            runtime.set_status(McpStatus::Failed(format!(
+                "Cannot listen on 127.0.0.1:{} ({e}). Is another instance running?",
+                runtime.port
+            )));
+            return;
+        }
+    };
+    runtime.set_status(McpStatus::Running);
+    if let Err(e) = axum::serve(listener, build_router(ctx)).await {
+        runtime.set_status(McpStatus::Failed(format!("MCP server stopped: {e}")));
+    }
+}

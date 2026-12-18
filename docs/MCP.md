@@ -89,7 +89,7 @@ Returns `columns` (name, type, not_null, default, primary_key), the ordered `pri
 
 - Allowed only when **Read-Write** is on *for that database*. Otherwise it returns `isError` with: `"Write access is disabled for database '<name>'. Enable Read-Write for it in SQLiteMCP Studio's status bar to allow write_query."`
 - One `INSERT`, `UPDATE`, or `DELETE` statement. Authorizer denies DDL (`CREATE/DROP/ALTER`), `ATTACH`, and `PRAGMA`.
-- Returns `{ rows_affected }` (plus `returning` rows for `... RETURNING`). On success the app emits `db-updated` (grid refreshes) and `mcp-write` (toast showing the SQL).
+- Returns `{ rows_affected }` (plus `returning` rows for `... RETURNING`). On success the open window shows a toast with the SQL and refreshes the grid.
 
 ## Client setup
 

@@ -1,0 +1,582 @@
+//! The MCP router end to end, in process (`tower::ServiceExt::oneshot`).
+
+use super::rpc::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE, SUPPORTED_PROTOCOLS};
+use super::*;
+use crate::domain::Database;
+use crate::drivers::sqlite::SqliteDatabase;
+use crate::state::{lock, new_shared_state};
+use axum::body::Body;
+use axum::http::Request as HttpRequest;
+use axum::http::StatusCode;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-token-0123456789abcdef0123456789abcdef";
+const PORT: u16 = 3333;
+
+struct Harness {
+    router: Router,
+    state: SharedState,
+    runtime: McpRuntime,
+    writes: Arc<Mutex<Vec<McpWrite>>>,
+}
+
+fn users_db(location: &str) -> Box<dyn Database> {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), title TEXT);
+         INSERT INTO users (name) VALUES ('ann'), ('bob');",
+    )
+    .unwrap();
+    Box::new(SqliteDatabase::from_connection(conn, location))
+}
+
+/// One database, "main", exposed and read-only.
+fn harness() -> Harness {
+    let state = new_shared_state();
+    lock(&state).add_db(users_db("/projects/main.db"));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let sink = writes.clone();
+    let runtime = McpRuntime::with_token(
+        PORT,
+        TOKEN.into(),
+        std::env::temp_dir().join("unused-token"),
+    );
+    let ctx = McpCtx {
+        state: state.clone(),
+        runtime: runtime.clone(),
+        on_write: Arc::new(move |w| sink.lock().unwrap().push(w)),
+    };
+    Harness {
+        router: build_router(ctx),
+        state,
+        runtime,
+        writes,
+    }
+}
+
+fn user_count(h: &Harness, index: usize) -> i64 {
+    let result = lock(&h.state).dbs[index]
+        .conn
+        .run_sql("SELECT COUNT(*) FROM users")
+        .unwrap();
+    result.rows[0][0].as_i64().unwrap()
+}
+
+fn post_req(
+    host: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    body: &str,
+) -> HttpRequest<Body> {
+    let mut b = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", host)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+async fn send(h: &Harness, req: HttpRequest<Body>) -> (StatusCode, Value) {
+    let resp = h.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn rpc_call(h: &Harness, method: &str, params: Value) -> (StatusCode, Value) {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    send(h, post_req("127.0.0.1:3333", Some(TOKEN), None, &body)).await
+}
+
+async fn tool(h: &Harness, name: &str, args: Value) -> Value {
+    let (status, v) = rpc_call(h, "tools/call", json!({ "name": name, "arguments": args })).await;
+    assert_eq!(status, StatusCode::OK);
+    v["result"].clone()
+}
+
+fn text(result: &Value) -> String {
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+// -- auth -------------------------------------------------------------
+
+#[tokio::test]
+async fn rejects_missing_or_wrong_token() {
+    let h = harness();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let (s, _) = send(&h, post_req("127.0.0.1:3333", None, None, body)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(&h, post_req("127.0.0.1:3333", Some("wrong"), None, body)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(&h, post_req("127.0.0.1:3333", Some(TOKEN), None, body)).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rejects_foreign_host_and_origin() {
+    let h = harness();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    for host in [
+        "evil.example.com",
+        "evil.example.com:3333",
+        "127.0.0.1:9999",
+        "127.0.0.1",
+    ] {
+        let (s, _) = send(&h, post_req(host, Some(TOKEN), None, body)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "host {host}");
+    }
+    for origin in [
+        "https://evil.example.com",
+        "http://localhost.evil.com",
+        "null",
+        "tauri://localhost",
+    ] {
+        let (s, _) = send(
+            &h,
+            post_req("127.0.0.1:3333", Some(TOKEN), Some(origin), body),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "origin {origin}");
+    }
+    for origin in [
+        "http://localhost:5173",
+        "http://127.0.0.1:3333",
+        "http://[::1]:8080",
+    ] {
+        let (s, _) = send(
+            &h,
+            post_req("localhost:3333", Some(TOKEN), Some(origin), body),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "origin {origin}");
+    }
+}
+
+#[tokio::test]
+async fn disabled_server_returns_503_after_auth() {
+    let h = harness();
+    h.runtime.set_enabled(false);
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let (s, v) = send(&h, post_req("127.0.0.1:3333", Some(TOKEN), None, body)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"]["message"].as_str().unwrap().contains("disabled"));
+    let (s, _) = send(&h, post_req("127.0.0.1:3333", None, None, body)).await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated callers learn nothing"
+    );
+}
+
+#[tokio::test]
+async fn get_mcp_is_not_allowed_and_health_is_open() {
+    let h = harness();
+    let req = HttpRequest::builder()
+        .method("GET")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:3333")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _) = send(&h, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    let req = HttpRequest::builder()
+        .uri("/health")
+        .body(Body::empty())
+        .unwrap();
+    let (s, v) = send(&h, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "ok");
+}
+
+// -- protocol ---------------------------------------------------------
+
+#[tokio::test]
+async fn initialize_ping_and_list() {
+    let h = harness();
+    let (_, v) = rpc_call(&h, "initialize", json!({ "protocolVersion": "2025-03-26" })).await;
+    assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(v["result"]["serverInfo"]["name"], "sqlite-viewer");
+    let (_, v) = rpc_call(&h, "initialize", json!({ "protocolVersion": "1999-01-01" })).await;
+    assert_eq!(v["result"]["protocolVersion"], SUPPORTED_PROTOCOLS[0]);
+    let (_, v) = rpc_call(&h, "ping", Value::Null).await;
+    assert_eq!(v["result"], json!({}));
+    let (_, v) = rpc_call(&h, "tools/list", Value::Null).await;
+    let names: Vec<_> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "list_databases",
+            "list_tables",
+            "describe_table",
+            "read_query",
+            "write_query"
+        ]
+    );
+    let (_, v) = rpc_call(&h, "bogus/method", Value::Null).await;
+    assert_eq!(v["error"]["code"], ERR_METHOD_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn notifications_get_202_and_bad_json_gets_parse_error() {
+    let h = harness();
+    let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let (s, _) = send(&h, post_req("127.0.0.1:3333", Some(TOKEN), None, body)).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, v) = send(&h, post_req("127.0.0.1:3333", Some(TOKEN), None, "{nope")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["error"]["code"], ERR_PARSE);
+}
+
+#[tokio::test]
+async fn batches_are_supported() {
+    let h = harness();
+    let body = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#;
+    let (s, v) = send(&h, post_req("127.0.0.1:3333", Some(TOKEN), None, body)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+}
+
+// -- tools ------------------------------------------------------------
+
+#[tokio::test]
+async fn list_and_describe() {
+    let h = harness();
+    let r = tool(&h, "list_tables", json!({})).await;
+    assert_eq!(r["isError"], false);
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(t["tables"].as_array().unwrap().len(), 2);
+
+    let r = tool(&h, "describe_table", json!({ "table_name": "POSTS" })).await;
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(t["name"], "posts");
+    assert_eq!(t["primary_key"], json!(["id"]));
+    assert_eq!(t["foreign_keys"][0]["table"], "users");
+    assert_eq!(t["columns"].as_array().unwrap().len(), 3);
+
+    let r = tool(&h, "describe_table", json!({ "table_name": "ghost" })).await;
+    assert_eq!(r["isError"], true);
+    let r = tool(&h, "describe_table", json!({})).await;
+    assert_eq!(r["isError"], true);
+}
+
+#[tokio::test]
+async fn read_query_returns_objects_and_blocks_writes() {
+    let h = harness();
+    let r = tool(
+        &h,
+        "read_query",
+        json!({ "sql": "SELECT id, name FROM users ORDER BY id" }),
+    )
+    .await;
+    assert_eq!(r["isError"], false);
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(t["rows"][0], json!({ "id": 1, "name": "ann" }));
+    assert_eq!(t["row_count"], 2);
+    assert_eq!(t["truncated"], false);
+
+    for sql in [
+        "DELETE FROM users",
+        "DROP TABLE users",
+        "PRAGMA user_version = 4",
+        "ATTACH ':memory:' AS x",
+        "SELECT 1; SELECT 2",
+    ] {
+        let r = tool(&h, "read_query", json!({ "sql": sql })).await;
+        assert_eq!(r["isError"], true, "{sql}");
+    }
+    assert_eq!(user_count(&h, 0), 2);
+}
+
+#[tokio::test]
+async fn write_query_is_denied_in_read_only_mode() {
+    let h = harness();
+    assert!(lock(&h.state).dbs[0].mcp_read_only);
+    let r = tool(
+        &h,
+        "write_query",
+        json!({ "sql": "INSERT INTO users (name) VALUES ('eve')" }),
+    )
+    .await;
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("Read-Write"), "{}", text(&r));
+    assert!(
+        h.writes.lock().unwrap().is_empty(),
+        "no event on denied write"
+    );
+    assert_eq!(user_count(&h, 0), 2);
+}
+
+#[tokio::test]
+async fn write_query_works_in_read_write_mode_and_notifies() {
+    let h = harness();
+    lock(&h.state).dbs[0].mcp_read_only = false;
+    let r = tool(
+        &h,
+        "write_query",
+        json!({ "sql": "INSERT INTO users (name) VALUES ('eve')" }),
+    )
+    .await;
+    assert_eq!(r["isError"], false, "{}", text(&r));
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(t["rows_affected"], 1);
+    {
+        let w = h.writes.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].rows_affected, 1);
+    }
+
+    let r = tool(
+        &h,
+        "write_query",
+        json!({ "sql": "UPDATE users SET name = 'x' WHERE id = 1 RETURNING id, name" }),
+    )
+    .await;
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(t["returning"]["rows"][0], json!({ "id": 1, "name": "x" }));
+
+    for sql in [
+        "DROP TABLE users",
+        "CREATE TABLE z (a)",
+        "SELECT * FROM users",
+        "PRAGMA user_version = 9",
+        "ATTACH ':memory:' AS x",
+        "INSERT INTO users (name) VALUES ('a'); DROP TABLE users",
+    ] {
+        let r = tool(&h, "write_query", json!({ "sql": sql })).await;
+        assert_eq!(r["isError"], true, "{sql}");
+    }
+    assert_eq!(
+        h.writes.lock().unwrap().len(),
+        2,
+        "failed writes emit nothing"
+    );
+}
+
+#[tokio::test]
+async fn no_database_open_is_a_tool_error() {
+    let h = harness();
+    lock(&h.state).dbs.clear();
+    let r = tool(&h, "list_tables", json!({})).await;
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("No database"), "{}", text(&r));
+}
+
+// -- several databases, per-database access -----------------------------
+
+/// "main" (exposed, read-only), "team" (exposed, read-write), "secret" (hidden).
+fn multi_harness() -> Harness {
+    let h = harness();
+    {
+        let mut s = lock(&h.state);
+        let team = s.add_db(users_db("/projects/team.db"));
+        s.set_db_mcp(team, true, false).unwrap();
+        let secret = s.add_db(users_db("/projects/secret.db"));
+        s.set_db_mcp(secret, false, false).unwrap();
+    }
+    h
+}
+
+#[tokio::test]
+async fn list_databases_shows_only_exposed_ones() {
+    let h = multi_harness();
+    let r = tool(&h, "list_databases", json!({})).await;
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    let dbs = t["databases"].as_array().unwrap();
+    assert_eq!(dbs.len(), 2);
+    assert_eq!(
+        dbs[0],
+        json!({ "name": "main", "path": "/projects/main.db", "writable": false })
+    );
+    assert_eq!(dbs[1]["name"], "team");
+    assert_eq!(dbs[1]["writable"], true);
+    assert!(
+        !text(&r).contains("secret"),
+        "hidden databases never appear"
+    );
+}
+
+#[tokio::test]
+async fn several_databases_require_a_name() {
+    let h = multi_harness();
+    let r = tool(&h, "list_tables", json!({})).await;
+    assert_eq!(r["isError"], true);
+    assert!(
+        text(&r).contains("main") && text(&r).contains("team"),
+        "{}",
+        text(&r)
+    );
+
+    let r = tool(&h, "list_tables", json!({ "database": "TEAM" })).await;
+    assert_eq!(r["isError"], false, "{}", text(&r));
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(t["database"], "team");
+}
+
+#[tokio::test]
+async fn hidden_database_is_unreachable_by_every_tool() {
+    let h = multi_harness();
+    for (name, args) in [
+        ("list_tables", json!({ "database": "secret" })),
+        (
+            "describe_table",
+            json!({ "database": "secret", "table_name": "users" }),
+        ),
+        (
+            "read_query",
+            json!({ "database": "secret", "sql": "SELECT * FROM users" }),
+        ),
+        (
+            "write_query",
+            json!({ "database": "secret", "sql": "DELETE FROM users" }),
+        ),
+        (
+            "read_query",
+            json!({ "database": "/projects/secret.db", "sql": "SELECT 1" }),
+        ),
+    ] {
+        let r = tool(&h, name, args).await;
+        assert_eq!(r["isError"], true, "{name}");
+        assert!(text(&r).contains("Unknown database"), "{}", text(&r));
+        let available = text(&r)
+            .split("Available databases:")
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !available.contains("secret"),
+            "the list of available databases must not include hidden ones: {}",
+            text(&r)
+        );
+    }
+    assert_eq!(user_count(&h, 2), 2, "hidden data untouched");
+}
+
+#[tokio::test]
+async fn write_access_is_decided_per_database() {
+    let h = multi_harness();
+    let denied = tool(
+        &h,
+        "write_query",
+        json!({ "database": "main", "sql": "INSERT INTO users (name) VALUES ('x')" }),
+    )
+    .await;
+    assert_eq!(denied["isError"], true);
+    assert!(text(&denied).contains("'main'"), "{}", text(&denied));
+
+    let ok = tool(
+        &h,
+        "write_query",
+        json!({ "database": "team", "sql": "INSERT INTO users (name) VALUES ('x')" }),
+    )
+    .await;
+    assert_eq!(ok["isError"], false, "{}", text(&ok));
+    assert_eq!(user_count(&h, 0), 2, "main unchanged");
+    assert_eq!(user_count(&h, 1), 3, "team changed");
+    let w = h.writes.lock().unwrap();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].database, "team");
+}
+
+#[tokio::test]
+async fn queries_hit_the_database_that_was_named() {
+    let h = multi_harness();
+    lock(&h.state).dbs[1]
+        .conn
+        .run_sql("DELETE FROM users WHERE name = 'bob'")
+        .unwrap();
+    for (db, expected) in [("main", 2), ("team", 1)] {
+        let r = tool(
+            &h,
+            "read_query",
+            json!({ "database": db, "sql": "SELECT COUNT(*) AS n FROM users" }),
+        )
+        .await;
+        let t: Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(t["rows"][0]["n"], expected, "{db}");
+        assert_eq!(t["database"], db);
+    }
+}
+
+#[tokio::test]
+async fn closing_or_hiding_the_only_database_makes_tools_fail_cleanly() {
+    let h = harness();
+    lock(&h.state).set_db_mcp(1, false, true).unwrap();
+    let r = tool(&h, "list_tables", json!({})).await;
+    assert_eq!(r["isError"], true);
+    assert!(
+        text(&r).contains("No database is available"),
+        "{}",
+        text(&r)
+    );
+    let r = tool(&h, "list_databases", json!({})).await;
+    assert_eq!(r["isError"], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(&r)).unwrap()["databases"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn server_starts_on_a_real_port_and_reports_conflicts() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let make_ctx = || McpCtx {
+        state: new_shared_state(),
+        runtime: McpRuntime::with_token(
+            port,
+            TOKEN.into(),
+            std::env::temp_dir().join("unused-token"),
+        ),
+        on_write: Arc::new(|_| {}),
+    };
+
+    let first = make_ctx();
+    let first_runtime = first.runtime.clone();
+    let task = tokio::spawn(serve(first));
+    for _ in 0..100 {
+        if first_runtime.status() == McpStatus::Running {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(first_runtime.status(), McpStatus::Running);
+
+    let second = make_ctx();
+    let second_runtime = second.runtime.clone();
+    serve(second).await;
+    assert!(
+        matches!(second_runtime.status(), McpStatus::Failed(m) if m.contains("Cannot listen")),
+        "port conflict must be reported"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn unknown_tool_is_invalid_params() {
+    let h = harness();
+    let (_, v) = rpc_call(
+        &h,
+        "tools/call",
+        json!({ "name": "drop_everything", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], ERR_INVALID_PARAMS);
+}

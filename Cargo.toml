@@ -1,0 +1,65 @@
+[package]
+name = "sqlitemcp-studio"
+version = "0.2.0"
+description = "SQLite viewer with an embedded MCP server"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "sqlitemcp_studio_lib"
+crate-type = ["rlib"]
+
+[dependencies]
+# Native UI: egui on OpenGL. No webview, no JS engine.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+# Monochrome emoji/symbol fonts for the UI icons (static data in the binary, no image assets).
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+# File dialogs through the desktop portal (no GTK).
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+raw-window-handle = "0.6"
+png = "0.18"
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "rt", "rt-multi-thread", "macros", "sync", "time"] }
+axum = "0.8"
+thiserror = "2"
+getrandom = "0.3"
+subtle = "2"
+fallible-iterator = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Tray icon over D-Bus (StatusNotifierItem), no GTK.
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+# malloc_trim: hand freed memory back to the OS after the window closes.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# `cargo deb` (make bundle). The package name and file layout match the earlier Tauri package,
+# so installing this one upgrades it in place.
+[package.metadata.deb]
+name = "sq-lite-mcp-studio"
+maintainer = "sqlitemcp"
+section = "devel"
+priority = "optional"
+extended-description = "SQLite viewer with an embedded MCP server for AI clients."
+# The window loads X11/Wayland, xkbcommon and OpenGL at run time (dlopen), so they are listed
+# explicitly; $auto covers what the binary links directly.
+depends = "$auto, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxrandr2, libxi6, libwayland-client0, libwayland-egl1"
+assets = [
+    ["target/release/sqlitemcp-studio", "usr/bin/", "755"],
+    ["assets/linux/sqlitemcp-studio.desktop", "usr/share/applications/", "644"],
+    ["assets/icons/32x32.png", "usr/share/icons/hicolor/32x32/apps/sqlitemcp-studio.png", "644"],
+    ["assets/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/sqlitemcp-studio.png", "644"],
+    ["assets/icons/128x128@2x.png", "usr/share/icons/hicolor/256x256@2/apps/sqlitemcp-studio.png", "644"],
+]
