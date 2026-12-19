@@ -19,10 +19,10 @@ Requests with a missing/wrong token get `401`. Requests whose `Origin` is presen
 
 | Method | Behavior |
 |---|---|
-| `initialize` | Returns `protocolVersion` (echoes the client's if supported, else the latest supported), `capabilities: { tools: {} }`, `serverInfo: { name: "sqlite-viewer", version }` |
+| `initialize` | Returns `protocolVersion` (echoes the client's if supported, else the latest supported), `capabilities: { tools: { listChanged: false } }`, `serverInfo: { name: "sqlite-viewer", version }` and `instructions` (a short how-to for the model: call `list_databases` first) |
 | `notifications/initialized` and other notifications | `202 Accepted`, empty body |
 | `ping` | `{}` |
-| `tools/list` | The five tools below |
+| `tools/list` | The five tools below. Each carries `annotations`: `readOnlyHint: true` on the four reading tools, `destructiveHint: true` on `write_query`, so clients can auto-approve reads |
 | `tools/call` | Runs a tool |
 | anything else | JSON-RPC error `-32601` |
 

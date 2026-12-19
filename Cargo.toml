@@ -4,6 +4,9 @@ version = "0.2.0"
 description = "SQLite viewer with an embedded MCP server"
 edition = "2021"
 license = "MIT"
+authors = ["Majid Ali <majidaliqau@gmail.com>"]
+homepage = "https://github.com/Majid-Ali-Watto/SQLiteMCP-Studio"
+repository = "https://github.com/Majid-Ali-Watto/SQLiteMCP-Studio"
 publish = false
 
 [lib]
@@ -12,7 +15,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 # Native UI: egui on OpenGL. No webview, no JS engine.
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 # Monochrome emoji/symbol fonts for the UI icons (static data in the binary, no image assets).
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 # File dialogs through the desktop portal (no GTK).
@@ -49,7 +52,7 @@ strip = true
 # so installing this one upgrades it in place.
 [package.metadata.deb]
 name = "sq-lite-mcp-studio"
-maintainer = "sqlitemcp"
+maintainer = "Majid Ali <Majid-Ali-Watto@users.noreply.github.com>"
 section = "devel"
 priority = "optional"
 extended-description = "SQLite viewer with an embedded MCP server for AI clients."
@@ -60,6 +63,8 @@ assets = [
     ["target/release/sqlitemcp-studio", "usr/bin/", "755"],
     ["assets/linux/sqlitemcp-studio.desktop", "usr/share/applications/", "644"],
     ["assets/icons/32x32.png", "usr/share/icons/hicolor/32x32/apps/sqlitemcp-studio.png", "644"],
+    ["assets/icons/64x64.png", "usr/share/icons/hicolor/64x64/apps/sqlitemcp-studio.png", "644"],
     ["assets/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/sqlitemcp-studio.png", "644"],
-    ["assets/icons/128x128@2x.png", "usr/share/icons/hicolor/256x256@2/apps/sqlitemcp-studio.png", "644"],
+    ["assets/icons/128x128@2x.png", "usr/share/icons/hicolor/256x256/apps/sqlitemcp-studio.png", "644"],
+    ["assets/icons/icon.png", "usr/share/icons/hicolor/512x512/apps/sqlitemcp-studio.png", "644"],
 ]

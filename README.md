@@ -121,6 +121,17 @@ The MCP server binds to loopback only, requires a bearer token, validates `Origi
 - [docs/ROADMAP.md](docs/ROADMAP.md): build phases and acceptance criteria
 - [CLAUDE.md](CLAUDE.md): conventions for AI-assisted development in this repo
 
+## Author and contact
+
+**Majid Ali**, Full Stack Web Developer (Islamabad, Pakistan).
+
+- Email: [majidaliqau@gmail.com](mailto:majidaliqau@gmail.com)
+- Portfolio: [majidev.netlify.app](https://majidev.netlify.app)
+- LinkedIn: [majid-ali-074b97245](https://www.linkedin.com/in/majid-ali-074b97245/)
+- GitHub: [@Majid-Ali-Watto](https://github.com/Majid-Ali-Watto)
+
+Bug reports and ideas: [open an issue](https://github.com/Majid-Ali-Watto/SQLiteMCP-Studio/issues).
+
 ## License
 
 [MIT](LICENSE)

@@ -20,6 +20,9 @@ struct Tool {
     required: &'static [&'static str],
     /// Accepts the optional `database` argument.
     takes_database: bool,
+    /// Only reads (MCP `readOnlyHint`); a tool that writes is marked destructive, since it can
+    /// UPDATE or DELETE rows.
+    read_only: bool,
     run: fn(&McpCtx, &Value) -> AppResult<Value>,
 }
 
@@ -30,6 +33,7 @@ const TOOLS: &[Tool] = &[
         properties: || json!({}),
         required: &[],
         takes_database: false,
+        read_only: true,
         run: list_databases,
     },
     Tool {
@@ -38,6 +42,7 @@ const TOOLS: &[Tool] = &[
         properties: || json!({}),
         required: &[],
         takes_database: true,
+        read_only: true,
         run: list_tables,
     },
     Tool {
@@ -48,6 +53,7 @@ const TOOLS: &[Tool] = &[
         },
         required: &["table_name"],
         takes_database: true,
+        read_only: true,
         run: describe_table,
     },
     Tool {
@@ -57,6 +63,7 @@ const TOOLS: &[Tool] = &[
         properties: || json!({ "sql": { "type": "string", "description": "A single SELECT statement" } }),
         required: &["sql"],
         takes_database: true,
+        read_only: true,
         run: read_query,
     },
     Tool {
@@ -67,6 +74,7 @@ const TOOLS: &[Tool] = &[
         },
         required: &["sql"],
         takes_database: true,
+        read_only: false,
         run: write_query,
     },
 ];
@@ -92,7 +100,17 @@ fn definition(tool: &Tool) -> Value {
     if !tool.required.is_empty() {
         schema["required"] = json!(tool.required);
     }
-    json!({ "name": tool.name, "description": tool.description, "inputSchema": schema })
+    let annotations = if tool.read_only {
+        json!({ "readOnlyHint": true, "openWorldHint": false })
+    } else {
+        json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false })
+    };
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": schema,
+        "annotations": annotations,
+    })
 }
 
 /// Handles `tools/call`. Tool failures are results with `isError: true`; only malformed calls
@@ -319,6 +337,14 @@ mod tests {
                     d["name"]
                 );
             }
+            let writes = d["name"] == "write_query";
+            assert_eq!(d["annotations"]["readOnlyHint"], !writes, "{}", d["name"]);
+            assert_eq!(
+                d["annotations"]["destructiveHint"] == true,
+                writes,
+                "{}",
+                d["name"]
+            );
         }
     }
 }
