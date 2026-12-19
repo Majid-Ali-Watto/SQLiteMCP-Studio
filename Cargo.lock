@@ -2985,6 +2985,7 @@ dependencies = [
  "http-body-util",
  "ksni",
  "libc",
+ "percent-encoding",
  "png",
  "raw-window-handle",
  "rfd",

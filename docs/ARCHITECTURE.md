@@ -67,6 +67,7 @@ ui/                    the window (people's front door)
 mcp/                   axum MCP server (AI front door; thin)
                        mod.rs: router, serve, McpCtx      auth.rs: Host/Origin (all routes), token + master switch (/mcp)
                        rpc.rs: JSON-RPC envelope           tools.rs: tool registry + handlers
+                       resources.rs: schema resources (sqlite://{db}/schema, /tables/{t})   prompts.rs: user-started prompts
                        audit.rs: append-only log of MCP writes (mcp-audit.log, rotated at 5 MiB)
                        runtime.rs: port, token file, bind status, master switch    tests.rs: router end to end
 state/                 mod.rs: AppState / OpenDb registry, resolve_mcp_db
@@ -94,6 +95,8 @@ error.rs               AppError (thiserror)
 4. Add its threat notes to `docs/SECURITY.md`.
 
 **An MCP tool:** add one `Tool` entry and its handler in `mcp/tools.rs`; reach databases only through `AppState::resolve_mcp_db`; document it in `docs/MCP.md`.
+
+**An MCP resource or prompt:** a `Target` variant (URI, parsing, `content`) in `mcp/resources.rs`, or a `Prompt` entry and its text in `mcp/prompts.rs`. The same rule applies: databases only through `resolve_mcp_db` (done by `content`), and an unknown or hidden one is "not found". Prompts keep the work read-only and embed the resource they are about. Document it in `docs/MCP.md`.
 
 **A context-menu action:** add a variant to the panel's event enum (`SidebarEvent`, `GridEvent`), draw the entry in that panel's menu function, and handle the event where its state lives (`app.rs` for confirmations and cross-panel actions). Schema changes and upkeep go through `Workspace::run_task`, which toasts the result and reloads the database. Destructive actions ask first with `Confirm`.
 

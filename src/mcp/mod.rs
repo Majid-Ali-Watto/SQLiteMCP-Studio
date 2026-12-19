@@ -3,11 +3,15 @@
 //! - `auth`: Host / Origin, bearer-token and master-switch middleware
 //! - `rpc`: JSON-RPC envelope, batching, protocol methods
 //! - `tools`: the tool registry; one entry per tool
+//! - `resources`: schema resources (`sqlite://{database}/schema`, `.../tables/{table}`)
+//! - `prompts`: user-started workflows (`explore_database`, `analyze_table`)
 //! - `audit`: the append-only log of MCP writes
 //! - `runtime`: port, token and bind status
 
 mod audit;
 mod auth;
+mod prompts;
+mod resources;
 mod rpc;
 mod runtime;
 #[cfg(test)]

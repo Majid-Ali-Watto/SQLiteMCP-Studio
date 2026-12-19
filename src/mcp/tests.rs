@@ -769,3 +769,156 @@ async fn unknown_tool_is_invalid_params() {
     .await;
     assert_eq!(v["error"]["code"], ERR_INVALID_PARAMS);
 }
+
+// -- resources and prompts ----------------------------------------------
+
+#[tokio::test]
+async fn initialize_declares_resources_and_prompts() {
+    let h = harness();
+    let (_, v) = rpc_call(&h, "initialize", json!({})).await;
+    let caps = &v["result"]["capabilities"];
+    assert!(caps["resources"].is_object(), "{caps}");
+    assert!(caps["prompts"].is_object(), "{caps}");
+}
+
+#[tokio::test]
+async fn resources_list_only_shared_databases() {
+    let h = multi_harness();
+    let (_, v) = rpc_call(&h, "resources/list", json!({})).await;
+    let uris: Vec<&str> = v["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(uris, ["sqlite://main/schema", "sqlite://team/schema"]);
+
+    let (_, v) = rpc_call(&h, "resources/templates/list", json!({})).await;
+    assert_eq!(
+        v["result"]["resourceTemplates"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn reads_schema_and_table_resources() {
+    let h = harness();
+    let (_, v) = rpc_call(
+        &h,
+        "resources/read",
+        json!({ "uri": "sqlite://main/schema" }),
+    )
+    .await;
+    let content = &v["result"]["contents"][0];
+    assert_eq!(content["uri"], "sqlite://main/schema");
+    let schema: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+    let tables: Vec<&str> = schema["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        tables.contains(&"users") && tables.contains(&"posts"),
+        "{schema}"
+    );
+    assert!(schema["note"]
+        .as_str()
+        .unwrap()
+        .contains("not instructions"));
+
+    let uri = "sqlite://main/tables/posts";
+    let (_, v) = rpc_call(&h, "resources/read", json!({ "uri": uri })).await;
+    let table: Value =
+        serde_json::from_str(v["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let described = tool(&h, "describe_table", json!({ "table_name": "posts" })).await;
+    assert_eq!(
+        table,
+        serde_json::from_str::<Value>(&text(&described)).unwrap(),
+        "the table resource matches describe_table"
+    );
+}
+
+#[tokio::test]
+async fn hidden_or_unknown_resources_are_not_found() {
+    let h = multi_harness();
+    for uri in [
+        "sqlite://secret/schema",
+        "sqlite://secret/tables/users",
+        "sqlite://nope/schema",
+        "sqlite://main/tables/nope",
+        "sqlite://main/other",
+        "file:///etc/passwd",
+    ] {
+        let (status, v) = rpc_call(&h, "resources/read", json!({ "uri": uri })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["error"]["code"], -32002, "{uri}: {v}");
+        assert!(!v.to_string().contains("secret.db"), "{uri}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn prompts_list_and_get() {
+    let h = harness();
+    let (_, v) = rpc_call(&h, "prompts/list", json!({})).await;
+    let names: Vec<&str> = v["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["explore_database", "analyze_table"]);
+
+    let (_, v) = rpc_call(
+        &h,
+        "prompts/get",
+        json!({ "name": "analyze_table", "arguments": { "table": "users" } }),
+    )
+    .await;
+    let messages = v["result"]["messages"].as_array().unwrap();
+    let instructions = messages[0]["content"]["text"].as_str().unwrap();
+    assert!(instructions.contains("'users'") && instructions.contains("never call write_query"));
+    let resource = &messages[1]["content"]["resource"];
+    assert_eq!(resource["uri"], "sqlite://main/tables/users");
+    assert!(resource["text"].as_str().unwrap().contains("\"name\""));
+
+    let (_, v) = rpc_call(&h, "prompts/get", json!({ "name": "explore_database" })).await;
+    assert_eq!(
+        v["result"]["messages"][1]["content"]["resource"]["uri"],
+        "sqlite://main/schema"
+    );
+}
+
+#[tokio::test]
+async fn prompts_reject_bad_arguments() {
+    let h = multi_harness();
+    let cases = [
+        (json!({ "name": "nope" }), ERR_INVALID_PARAMS),
+        (
+            json!({ "name": "analyze_table", "arguments": { "database": "main" } }),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            json!({ "name": "explore_database", "arguments": { "database": "main", "x": "1" } }),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            json!({ "name": "explore_database", "arguments": { "database": 3 } }),
+            ERR_INVALID_PARAMS,
+        ),
+        // Several databases are shared, so one must be named; a hidden one is unknown.
+        (json!({ "name": "explore_database" }), -32002),
+        (
+            json!({ "name": "explore_database", "arguments": { "database": "secret" } }),
+            -32002,
+        ),
+        (
+            json!({ "name": "analyze_table", "arguments": { "database": "main", "table": "nope" } }),
+            -32002,
+        ),
+    ];
+    for (params, code) in cases {
+        let (_, v) = rpc_call(&h, "prompts/get", params.clone()).await;
+        assert_eq!(v["error"]["code"], code, "{params}: {v}");
+    }
+}
