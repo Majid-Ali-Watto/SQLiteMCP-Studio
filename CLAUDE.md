@@ -10,7 +10,7 @@ SQLiteMCP Studio: a native Rust SQLite viewer (egui UI, no webview) with an embe
 
 All targets run services from `docker-compose.yml` in image `sqlitemcp-dev` (built from `./Dockerfile`; tools only, the repo is bind-mounted at `/work`). Cargo cache, build output and app data are named volumes. `dev` shares the host X11 socket, the host D-Bus session bus (tray, file dialogs) and the host network, so AI clients on the host reach the MCP server on `127.0.0.1:3333`.
 
-Tests: unit tests sit next to the code (each `drivers/sqlite/*.rs`, `state/`, `mcp/`, `ui/*.rs`); the MCP router is tested in-process with `tower::ServiceExt::oneshot` in `mcp/tests.rs`; `ui/tests.rs` drives the real `App` headlessly (egui context, no screen) against a temp-file database. `scripts/e2e-smoke.sh` runs the real app on Xvfb and checks the MCP server over HTTP. CI runs all of it (plus macOS and Windows tests).
+Tests: unit tests sit next to the code (each `drivers/sqlite/*.rs`, `state/`, `mcp/`, `ui/*.rs`); the MCP router is tested in-process with `tower::ServiceExt::oneshot` in `mcp/tests.rs`; `ui/tests.rs` drives the real `App` headlessly (egui context, no screen) against a temp-file database. `scripts/e2e-smoke.sh` runs the real app on Xvfb and checks the MCP server over HTTP. CI runs all of it on Linux.
 
 ## Layout
 

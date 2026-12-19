@@ -85,7 +85,7 @@ Running the app window from Docker needs a Linux desktop. On macOS or Windows yo
 
 Do not run `cargo` on the host; the supported setup is the container. [docker-compose.yml](docker-compose.yml) explains how the window and network are wired.
 
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same checks on every push and pull request. It also builds and tests natively on macOS and Windows runners, which Docker cannot reproduce.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same checks on every push and pull request.
 
 ## Connecting an AI client
 
