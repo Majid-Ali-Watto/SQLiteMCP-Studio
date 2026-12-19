@@ -236,10 +236,15 @@ fn rename_empty_and_drop_from_the_sidebar() {
     h.app
         .sidebar_event_for_test(SidebarEvent::Rename("items".into()));
     h.app.rename_for_test("products");
-    h.until("renamed and selected", |a| {
-        a.workspace().selected() == Some("products") && a.browser().total_rows() == Some(3)
+    // The schema reloads in its own background job, so wait for it too, not only the selection.
+    h.until("renamed, selected and schema reloaded", |a| {
+        a.workspace().selected() == Some("products")
+            && a.browser().total_rows() == Some(3)
+            && a.workspace()
+                .schema()
+                .is_some_and(|s| s.tables.iter().any(|t| t.name == "products"))
     });
-    assert!(h.table_names().contains(&"products".to_string()));
+    assert!(!h.table_names().contains(&"items".to_string()));
     assert!(h.has_toast("Renamed items to products"));
 
     h.app
