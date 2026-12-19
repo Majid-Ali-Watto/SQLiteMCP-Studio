@@ -1,5 +1,6 @@
-//! Request gate for `/mcp`: Host and Origin must be loopback (DNS rebinding, CSRF), the bearer
-//! token must match (constant time), and the server must be switched on. See docs/SECURITY.md.
+//! Request gates. `host_origin` runs on every route: Host and Origin must be loopback (DNS
+//! rebinding, CSRF). `authorize` runs on `/mcp` only: the bearer token must match (constant
+//! time) and the server must be switched on. See docs/SECURITY.md.
 
 use super::rpc::{error_body, ERR_DISABLED};
 use super::McpCtx;
@@ -48,7 +49,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
-pub(super) async fn guard(State(ctx): State<McpCtx>, req: Request, next: Next) -> Response {
+pub(super) async fn host_origin(State(ctx): State<McpCtx>, req: Request, next: Next) -> Response {
     let headers = req.headers();
 
     let host_ok = headers
@@ -67,7 +68,11 @@ pub(super) async fn guard(State(ctx): State<McpCtx>, req: Request, next: Next) -
         )
             .into_response();
     }
+    next.run(req).await
+}
 
+pub(super) async fn authorize(State(ctx): State<McpCtx>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
     let expected = ctx.runtime.token();
     let authorized = bearer_token(headers)
         .map(|given| bool::from(given.as_bytes().ct_eq(expected.as_bytes())))

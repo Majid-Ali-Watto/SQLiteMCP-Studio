@@ -25,6 +25,18 @@ pub fn text(bytes: &[u8]) -> Value {
     Value::String(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Text cut to `max_chars` characters, followed by a marker with the full length
+/// (`"<first N chars>… (M chars)"`). Shorter text is returned unchanged.
+pub fn text_capped(bytes: &[u8], max_chars: usize) -> Value {
+    let s = String::from_utf8_lossy(bytes);
+    let total = s.chars().count();
+    if total <= max_chars {
+        return Value::String(s.into_owned());
+    }
+    let head: String = s.chars().take(max_chars).collect();
+    Value::String(format!("{head}… ({total} chars)"))
+}
+
 pub fn blob(len: usize) -> Value {
     Value::String(format!("<BLOB: {len} bytes>"))
 }
@@ -46,5 +58,16 @@ mod tests {
         assert_eq!(real(f64::INFINITY), Value::Null);
         assert_eq!(blob(2), Value::from("<BLOB: 2 bytes>"));
         assert_eq!(text(b"hi"), Value::from("hi"));
+    }
+
+    #[test]
+    fn long_text_is_cut_with_a_marker_counting_characters() {
+        assert_eq!(text_capped(b"abc", 3), Value::from("abc"));
+        assert_eq!(text_capped(b"abcd", 3), Value::from("abc… (4 chars)"));
+        // Counts characters, not bytes: 'é' is two bytes but one character.
+        assert_eq!(
+            text_capped("ééé".as_bytes(), 2),
+            Value::from("éé… (3 chars)")
+        );
     }
 }

@@ -10,37 +10,75 @@ use rusqlite::{Connection, Row, Statement};
 use serde_json::Value;
 use std::time::Instant;
 
-pub(super) fn value_to_json(v: ValueRef<'_>) -> Value {
+/// Size limits for rows returned to an MCP client. The UI passes none.
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    /// Characters kept from each TEXT cell.
+    pub cell_chars: usize,
+    /// Approximate bytes of row data; rows that would exceed it are dropped.
+    pub bytes: usize,
+}
+
+pub(super) fn value_to_json(v: ValueRef<'_>, cell_chars: Option<usize>) -> Value {
     match v {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => value::integer(i),
         ValueRef::Real(f) => value::real(f),
-        ValueRef::Text(t) => value::text(t),
+        ValueRef::Text(t) => match cell_chars {
+            Some(max) => value::text_capped(t, max),
+            None => value::text(t),
+        },
         ValueRef::Blob(b) => value::blob(b.len()),
     }
 }
 
 /// The first `n` columns of a row as JSON.
-pub(super) fn row_to_json(row: &Row<'_>, n: usize) -> rusqlite::Result<Vec<Value>> {
-    (0..n).map(|i| row.get_ref(i).map(value_to_json)).collect()
+pub(super) fn row_to_json(
+    row: &Row<'_>,
+    n: usize,
+    cell_chars: Option<usize>,
+) -> rusqlite::Result<Vec<Value>> {
+    (0..n)
+        .map(|i| row.get_ref(i).map(|v| value_to_json(v, cell_chars)))
+        .collect()
 }
 
-/// Reads up to `cap` rows; `truncated` tells whether more were available.
+/// Approximate size of one JSON cell, for the byte budget.
+fn cell_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        _ => 8,
+    }
+}
+
+/// Reads up to `cap` rows; `truncated` tells whether more were available. With a `budget`,
+/// cells are cut and reading stops before the row that would exceed the byte budget.
 pub(super) fn collect_rows(
     stmt: &mut Statement<'_>,
     cap: usize,
+    budget: Option<Budget>,
 ) -> rusqlite::Result<(Vec<String>, Vec<Vec<Value>>, bool)> {
     let columns: Vec<String> = stmt.column_names().map(String::from).collect();
     let n = columns.len();
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     let mut truncated = false;
+    let mut used = 0usize;
     while let Some(row) = rows.next()? {
         if out.len() >= cap {
             truncated = true;
             break;
         }
-        out.push(row_to_json(row, n)?);
+        let values = row_to_json(row, n, budget.map(|b| b.cell_chars))?;
+        if let Some(b) = budget {
+            let size: usize = values.iter().map(cell_bytes).sum();
+            if used + size > b.bytes {
+                truncated = true;
+                break;
+            }
+            used += size;
+        }
+        out.push(values);
     }
     Ok((columns, out, truncated))
 }
@@ -60,7 +98,7 @@ pub(super) fn run_sql(conn: &Connection, sql: &str) -> AppResult<QueryResult> {
         ran_any = true;
         let writes = !stmt.readonly();
         if stmt.column_count() > 0 {
-            let (columns, rows, truncated) = collect_rows(&mut stmt, UI_MAX_ROWS)?;
+            let (columns, rows, truncated) = collect_rows(&mut stmt, UI_MAX_ROWS, None)?;
             result.columns = columns;
             result.rows = rows;
             result.truncated = truncated;
@@ -83,6 +121,31 @@ pub(super) fn run_sql(conn: &Connection, sql: &str) -> AppResult<QueryResult> {
 mod tests {
     use super::super::test_support::{fixture, many_rows};
     use super::*;
+
+    #[test]
+    fn budget_cuts_cells_and_stops_rows() {
+        let conn = fixture();
+        conn.execute("UPDATE users SET note = ?1", [&"n".repeat(50)])
+            .unwrap();
+        let mut stmt = conn.prepare("SELECT note FROM users").unwrap();
+        let budget = Budget {
+            cell_chars: 10,
+            bytes: 1_000,
+        };
+        let (_, rows, truncated) = collect_rows(&mut stmt, 100, Some(budget)).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(!truncated);
+        assert_eq!(rows[0][0], Value::from("nnnnnnnnnn… (50 chars)"));
+
+        let mut stmt = conn.prepare("SELECT note FROM users").unwrap();
+        let tight = Budget {
+            cell_chars: 10,
+            bytes: 25,
+        };
+        let (_, rows, truncated) = collect_rows(&mut stmt, 100, Some(tight)).unwrap();
+        assert_eq!(rows.len(), 1, "the second row would exceed the budget");
+        assert!(truncated);
+    }
 
     #[test]
     fn converts_all_value_types() {

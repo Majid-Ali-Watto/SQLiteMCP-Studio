@@ -76,7 +76,7 @@ pub(super) fn table_data(conn: &Connection, q: &TableQuery) -> AppResult<TableDa
     let mut rows_iter = stmt.query(params.as_slice())?;
     let mut rows = Vec::new();
     while let Some(row) = rows_iter.next()? {
-        rows.push(row_to_json(row, column_names.len())?);
+        rows.push(row_to_json(row, column_names.len(), None)?);
     }
 
     let total_rows: i64 = conn.query_row(
@@ -102,7 +102,7 @@ pub(super) fn scan_table(
     let n = stmt.column_count();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        each_row(&row_to_json(row, n)?)?;
+        each_row(&row_to_json(row, n, None)?)?;
     }
     Ok(())
 }

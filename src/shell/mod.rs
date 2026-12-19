@@ -12,7 +12,7 @@ mod startup;
 #[cfg(target_os = "linux")]
 mod tray;
 
-use crate::mcp::{self, McpCtx, McpRuntime, McpWrite};
+use crate::mcp::{self, AuditLog, McpCtx, McpRuntime, McpWrite};
 use crate::state::{self, new_shared_state, SettingsStore, SharedState};
 use crate::ui;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,6 +201,7 @@ pub fn run() {
         state: shared.clone(),
         runtime: mcp_runtime.clone(),
         on_write: Arc::new(move |write| notify.notify(UiEvent::McpWrite(write))),
+        audit: AuditLog::new(data_dir.join("mcp-audit.log")),
     }));
 
     #[cfg(unix)]

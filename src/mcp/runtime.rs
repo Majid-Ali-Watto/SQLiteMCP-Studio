@@ -89,6 +89,8 @@ fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     if let Ok(existing) = fs::read_to_string(path) {
         let t = existing.trim();
         if t.len() >= 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            // A token file made by an older version (or copied in) may be readable by others.
+            restrict_to_owner(path)?;
             return Ok(t.to_string());
         }
     }
@@ -110,17 +112,39 @@ fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
     }
     let mut file = options.open(path)?;
     file.write_all(token.as_bytes())?;
+    restrict_to_owner(path)
+}
+
+/// Mode 600 on unix: only the owner may read the token. (Creating the file with that mode is
+/// not enough when the file already exists.)
+fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_token_file_is_made_private_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-token");
+        let token = "ab".repeat(32);
+        fs::write(&path, &token).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(McpRuntime::init(dir.path(), 3333).unwrap().token(), token);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn token_is_created_persisted_and_rotated() {

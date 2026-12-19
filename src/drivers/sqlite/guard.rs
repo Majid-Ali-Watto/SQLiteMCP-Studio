@@ -1,10 +1,11 @@
 //! Guarded SQL for MCP clients: enforced by SQLite itself (authorizer + `readonly()` +
 //! progress-handler deadline), never by looking at keywords. See docs/SECURITY.md.
 
-use super::query::{collect_rows, elapsed_ms};
+use super::query::{collect_rows, elapsed_ms, Budget};
 use crate::domain::{Access, GuardOpts, QueryResult};
 use crate::error::{AppError, AppResult};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::Connection;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,11 @@ const INTROSPECTION_PRAGMAS: [&str; 9] = [
     "database_list",
     "collation_list",
 ];
+
+/// Functions denied even though the rest are allowed. `load_extension` runs native code;
+/// `fts3_tokenizer` can register a tokenizer (native code pointer) and is only needed to write FTS
+/// schema, so it is refused outright.
+const DENIED_FUNCTIONS: [&str; 2] = ["load_extension", "fts3_tokenizer"];
 
 fn is_introspection_pragma(name: &str) -> bool {
     INTROSPECTION_PRAGMAS
@@ -37,7 +43,10 @@ fn policy(action: AuthAction<'_>, access: Access) -> Authorization {
             Authorization::Allow
         }
         AuthAction::Function { function_name } => {
-            if function_name.eq_ignore_ascii_case("load_extension") {
+            if DENIED_FUNCTIONS
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(function_name))
+            {
                 Authorization::Deny
             } else {
                 Authorization::Allow
@@ -72,7 +81,8 @@ fn map_guarded_error(err: rusqlite::Error, access: Access, timeout: Duration) ->
     if matches!(err, rusqlite::Error::MultipleStatement) {
         return AppError::Invalid("Only one SQL statement is allowed per call".into());
     }
-    if msg.contains("not authorized") {
+    // SQLite says "not authorized" when preparing and "authorization denied" when running.
+    if msg.contains("not authorized") || msg.contains("authorization denied") {
         let allowed = match access {
             Access::ReadOnly => "read_query only permits SELECT-style reads",
             Access::ReadWrite => "write_query only permits INSERT, UPDATE and DELETE",
@@ -88,23 +98,27 @@ fn map_guarded_error(err: rusqlite::Error, access: Access, timeout: Duration) ->
     AppError::Sqlite(err)
 }
 
-/// Runs one statement under the MCP safety rules. The authorizer and the deadline are
-/// installed only for the duration of the call (the caller holds the state lock), so the
-/// UI's own queries are never restricted.
+/// Runs one statement under the MCP safety rules. The authorizer, the deadline and the lower
+/// value-size limit are set only for the duration of the call (the caller holds the state
+/// lock), and restored afterwards on success, error and panic alike, so the UI's own queries
+/// are never restricted.
 pub(super) fn run_guarded(
     conn: &mut Connection,
     sql: &str,
     access: Access,
     opts: GuardOpts,
 ) -> AppResult<QueryResult> {
-    if let Err(e) = install_guard(conn, access, opts.timeout) {
-        remove_guard(conn);
-        return Err(e);
-    }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_guarded_inner(conn, sql, access, opts)
-    }));
+    let previous_length = conn.limit(Limit::SQLITE_LIMIT_LENGTH)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, opts.max_value_bytes)?;
+    let outcome = match install_guard(conn, access, opts.timeout) {
+        Err(e) => Ok(Err(e)),
+        Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_guarded_inner(conn, sql, access, opts)
+        })),
+    };
     remove_guard(conn);
+    // Restoring a limit that was just read cannot meaningfully fail.
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, previous_length);
     match outcome {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
@@ -145,7 +159,11 @@ fn run_guarded_inner(
 
     let mut result = QueryResult::empty();
     if stmt.column_count() > 0 {
-        let (columns, rows, truncated) = collect_rows(&mut stmt, cap).map_err(map)?;
+        let budget = Budget {
+            cell_chars: opts.max_cell_chars,
+            bytes: opts.max_result_bytes,
+        };
+        let (columns, rows, truncated) = collect_rows(&mut stmt, cap, Some(budget)).map_err(map)?;
         result.columns = columns;
         result.rows = rows;
         result.truncated = truncated;
@@ -219,6 +237,7 @@ mod tests {
     use super::super::test_support::{fixture, many_rows, object_count};
     use super::*;
     use crate::domain::limits::{MCP_DEFAULT_ROWS, MCP_MAX_ROWS};
+    use serde_json::Value;
 
     fn read(conn: &mut Connection, sql: &str) -> AppResult<QueryResult> {
         run_guarded(conn, sql, Access::ReadOnly, GuardOpts::default())
@@ -365,6 +384,95 @@ mod tests {
             read(&mut conn, "SELECT 1").is_ok(),
             "connection still usable"
         );
+    }
+
+    #[test]
+    fn file_writing_and_native_loading_functions_are_denied_for_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("copy.db");
+        let vacuum = format!("VACUUM INTO '{}'", target.display());
+        assert!(read(&mut fixture(), &vacuum).is_err());
+        // write_query only checks `readonly()`, so the authorizer is what stops VACUUM INTO here.
+        let err = write(&mut fixture(), &vacuum).unwrap_err().to_string();
+        assert!(
+            err.contains("not permitted"),
+            "denied by the authorizer: {err}"
+        );
+        assert!(!target.exists(), "VACUUM INTO must not write a file");
+
+        for sql in [
+            "SELECT fts3_tokenizer('simple')",
+            "SELECT fts3_tokenizer('simple', x'00')",
+            "SELECT load_extension('x')",
+        ] {
+            let err = read(&mut fixture(), sql).unwrap_err().to_string();
+            assert!(err.contains("not authorized"), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn value_size_limit_applies_during_the_call_and_is_restored() {
+        let mut conn = fixture();
+        let before = conn.limit(Limit::SQLITE_LIMIT_LENGTH).unwrap();
+        let opts = GuardOpts {
+            max_value_bytes: 1_000,
+            ..GuardOpts::default()
+        };
+        for sql in [
+            "SELECT length(zeroblob(5000))",
+            "SELECT hex(zeroblob(2000))",
+        ] {
+            let r = run_guarded(&mut conn, sql, Access::ReadOnly, opts);
+            assert!(r.is_err(), "{sql} must hit the size limit");
+        }
+        let small = run_guarded(
+            &mut conn,
+            "SELECT length(zeroblob(500))",
+            Access::ReadOnly,
+            opts,
+        );
+        assert!(small.is_ok());
+        assert_eq!(
+            conn.limit(Limit::SQLITE_LIMIT_LENGTH).unwrap(),
+            before,
+            "limit restored"
+        );
+        assert!(conn
+            .query_row("SELECT length(zeroblob(5000))", [], |_| Ok(()))
+            .is_ok());
+    }
+
+    #[test]
+    fn mcp_results_cut_long_cells_and_stop_at_the_byte_budget() {
+        let mut conn = fixture();
+        conn.execute_batch(
+            "CREATE TABLE big (s TEXT);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 40)
+             INSERT INTO big SELECT replace(hex(zeroblob(50000)), '0', 'x') FROM c;",
+        )
+        .unwrap();
+        let r = read(&mut conn, "SELECT s FROM big LIMIT 40").unwrap();
+        assert_eq!(r.rows.len(), 40);
+        assert!(!r.truncated);
+        assert_eq!(
+            r.rows[0][0],
+            Value::from(format!("{}… (100000 chars)", "x".repeat(2_000)))
+        );
+
+        // Each cut cell is about 2 KB: a 10 KB budget keeps four rows and marks the rest.
+        let small = GuardOpts {
+            max_result_bytes: 10_000,
+            ..GuardOpts::default()
+        };
+        let r = run_guarded(
+            &mut conn,
+            "SELECT s FROM big LIMIT 40",
+            Access::ReadOnly,
+            small,
+        )
+        .unwrap();
+        assert_eq!(r.rows.len(), 4);
+        assert!(r.truncated);
     }
 
     #[test]

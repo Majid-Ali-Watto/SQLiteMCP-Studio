@@ -1,10 +1,12 @@
 //! Embedded MCP server: JSON-RPC 2.0 over Streamable HTTP (`POST /mcp`).
 //!
-//! - `auth`: Host / Origin / bearer-token / master-switch middleware
+//! - `auth`: Host / Origin, bearer-token and master-switch middleware
 //! - `rpc`: JSON-RPC envelope, batching, protocol methods
 //! - `tools`: the tool registry; one entry per tool
+//! - `audit`: the append-only log of MCP writes
 //! - `runtime`: port, token and bind status
 
+mod audit;
 mod auth;
 mod rpc;
 mod runtime;
@@ -12,6 +14,7 @@ mod runtime;
 mod tests;
 mod tools;
 
+pub use audit::{AuditLog, MAX_LOG_BYTES};
 pub use runtime::{McpRuntime, McpStatus};
 
 use crate::state::SharedState;
@@ -39,17 +42,28 @@ pub struct McpCtx {
     pub state: SharedState,
     pub runtime: McpRuntime,
     pub on_write: Arc<dyn Fn(McpWrite) + Send + Sync>,
+    /// Where successful MCP writes are recorded.
+    pub audit: AuditLog,
 }
 
 pub fn build_router(ctx: McpCtx) -> Router {
+    // /mcp: Host/Origin, then the token and master switch, then the body limit.
     let protected = Router::new()
         .route("/mcp", post(rpc::handle))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(ctx.clone(), auth::guard));
-    Router::new()
+        .layer(middleware::from_fn_with_state(ctx.clone(), auth::authorize))
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            auth::host_origin,
+        ));
+    // /health: no token (it reveals nothing), but still Host/Origin checked.
+    let health = Router::new()
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
-        .merge(protected)
-        .with_state(ctx)
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            auth::host_origin,
+        ));
+    health.merge(protected).with_state(ctx)
 }
 
 /// Binds the listener and serves until the process exits. Reports failures via `runtime.status`.

@@ -1,4 +1,7 @@
-use super::limits::{MCP_DEFAULT_ROWS, MCP_MAX_ROWS, MCP_TIMEOUT};
+use super::limits::{
+    MCP_DEFAULT_ROWS, MCP_MAX_CELL_CHARS, MCP_MAX_RESULT_BYTES, MCP_MAX_ROWS, MCP_MAX_VALUE_BYTES,
+    MCP_TIMEOUT,
+};
 use super::model::{
     DbInfo, KeyPart, Maintenance, ObjectKind, ObjectRef, QueryResult, Schema, Snippet, TableData,
     TableInfo, TableQuery,
@@ -24,6 +27,12 @@ pub struct GuardOpts {
     /// Rows returned at most, whatever the statement asks for.
     pub max_rows: usize,
     pub timeout: Duration,
+    /// Characters kept from each TEXT cell; longer text is cut with a marker.
+    pub max_cell_chars: usize,
+    /// Approximate bytes of row data in the result; rows past it are dropped.
+    pub max_result_bytes: usize,
+    /// SQLite's string and blob size limit for the duration of the call.
+    pub max_value_bytes: i32,
 }
 
 impl Default for GuardOpts {
@@ -32,6 +41,9 @@ impl Default for GuardOpts {
             default_rows: MCP_DEFAULT_ROWS,
             max_rows: MCP_MAX_ROWS,
             timeout: MCP_TIMEOUT,
+            max_cell_chars: MCP_MAX_CELL_CHARS,
+            max_result_bytes: MCP_MAX_RESULT_BYTES,
+            max_value_bytes: MCP_MAX_VALUE_BYTES,
         }
     }
 }

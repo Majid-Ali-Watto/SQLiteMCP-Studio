@@ -43,8 +43,15 @@ impl SettingsStore {
     }
 
     pub fn set_exposed(&mut self, location: &str, exposed: bool) -> AppResult<()> {
-        self.exposed.insert(location.to_string(), exposed);
-        self.save()
+        let previous = self.exposed.insert(location.to_string(), exposed);
+        if let Err(e) = self.save() {
+            match previous {
+                Some(old) => self.exposed.insert(location.to_string(), old),
+                None => self.exposed.remove(location),
+            };
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Databases that were open, in the order they were opened.

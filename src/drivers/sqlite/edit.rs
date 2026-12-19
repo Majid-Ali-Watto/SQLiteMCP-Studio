@@ -206,7 +206,7 @@ mod tests {
     }
 
     fn cell(conn: &Connection, sql: &str) -> Value {
-        conn.query_row(sql, [], |r| Ok(value_to_json(r.get_ref(0)?)))
+        conn.query_row(sql, [], |r| Ok(value_to_json(r.get_ref(0)?, None)))
             .unwrap()
     }
 

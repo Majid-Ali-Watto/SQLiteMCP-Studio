@@ -1,7 +1,10 @@
 //! The MCP router end to end, in process (`tower::ServiceExt::oneshot`).
 
-use super::rpc::{ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE, SUPPORTED_PROTOCOLS};
+use super::rpc::{
+    ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, SUPPORTED_PROTOCOLS,
+};
 use super::*;
+use crate::domain::limits::MCP_MAX_BATCH;
 use crate::domain::Database;
 use crate::drivers::sqlite::SqliteDatabase;
 use crate::state::{lock, new_shared_state};
@@ -10,6 +13,7 @@ use axum::http::Request as HttpRequest;
 use axum::http::StatusCode;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use tower::ServiceExt;
 
@@ -21,6 +25,9 @@ struct Harness {
     state: SharedState,
     runtime: McpRuntime,
     writes: Arc<Mutex<Vec<McpWrite>>>,
+    /// The audit log lives in this folder for the life of the harness.
+    audit_path: PathBuf,
+    _audit_dir: tempfile::TempDir,
 }
 
 fn users_db(location: &str) -> Box<dyn Database> {
@@ -45,16 +52,21 @@ fn harness() -> Harness {
         TOKEN.into(),
         std::env::temp_dir().join("unused-token"),
     );
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("mcp-audit.log");
     let ctx = McpCtx {
         state: state.clone(),
         runtime: runtime.clone(),
         on_write: Arc::new(move |w| sink.lock().unwrap().push(w)),
+        audit: AuditLog::new(audit_path.clone()),
     };
     Harness {
         router: build_router(ctx),
         state,
         runtime,
         writes,
+        audit_path,
+        _audit_dir: audit_dir,
     }
 }
 
@@ -193,11 +205,42 @@ async fn get_mcp_is_not_allowed_and_health_is_open() {
     assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
     let req = HttpRequest::builder()
         .uri("/health")
+        .header("host", "127.0.0.1:3333")
         .body(Body::empty())
         .unwrap();
     let (s, v) = send(&h, req).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"], "ok");
+}
+
+#[tokio::test]
+async fn health_is_behind_the_host_and_origin_check() {
+    let h = harness();
+    for (host, origin) in [
+        ("evil.example.com", None),
+        ("127.0.0.1:9999", None),
+        ("127.0.0.1:3333", Some("https://evil.example.com")),
+    ] {
+        let mut b = HttpRequest::builder().uri("/health").header("host", host);
+        if let Some(o) = origin {
+            b = b.header("origin", o);
+        }
+        let (s, _) = send(&h, b.body(Body::empty()).unwrap()).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "host {host} origin {origin:?}");
+    }
+}
+
+#[tokio::test]
+async fn health_refusal_has_no_body() {
+    let h = harness();
+    let req = HttpRequest::builder()
+        .uri("/health")
+        .header("host", "evil.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let (s, v) = send(&h, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(v, Value::Null, "the refusal carries no JSON body");
 }
 
 // -- protocol ---------------------------------------------------------
@@ -208,6 +251,13 @@ async fn initialize_ping_and_list() {
     let (_, v) = rpc_call(&h, "initialize", json!({ "protocolVersion": "2025-03-26" })).await;
     assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(v["result"]["serverInfo"]["name"], "sqlite-viewer");
+    assert!(
+        v["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted data"),
+        "instructions must say that database values are data"
+    );
     let (_, v) = rpc_call(&h, "initialize", json!({ "protocolVersion": "1999-01-01" })).await;
     assert_eq!(v["result"]["protocolVersion"], SUPPORTED_PROTOCOLS[0]);
     let (_, v) = rpc_call(&h, "ping", Value::Null).await;
@@ -251,6 +301,41 @@ async fn batches_are_supported() {
     let (s, v) = send(&h, post_req("127.0.0.1:3333", Some(TOKEN), None, body)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn batch_length_is_capped() {
+    let h = harness();
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let batch = |n: usize| format!("[{}]", vec![ping; n].join(","));
+
+    let (s, v) = send(
+        &h,
+        post_req("127.0.0.1:3333", Some(TOKEN), None, &batch(MCP_MAX_BATCH)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), MCP_MAX_BATCH);
+
+    let (s, v) = send(
+        &h,
+        post_req(
+            "127.0.0.1:3333",
+            Some(TOKEN),
+            None,
+            &batch(MCP_MAX_BATCH + 1),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["error"]["code"], ERR_INVALID_REQUEST);
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("limit is 10"));
+
+    let (_, v) = rpc_call(&h, "ping", Value::Null).await;
+    assert_eq!(v["result"], json!({}), "single requests are unaffected");
 }
 
 // -- tools ------------------------------------------------------------
@@ -302,6 +387,108 @@ async fn read_query_returns_objects_and_blocks_writes() {
         assert_eq!(r["isError"], true, "{sql}");
     }
     assert_eq!(user_count(&h, 0), 2);
+}
+
+#[tokio::test]
+async fn read_results_are_marked_as_data_and_long_cells_are_cut() {
+    let h = harness();
+    lock(&h.state).dbs[0]
+        .conn
+        .run_sql("CREATE TABLE docs (body TEXT); INSERT INTO docs VALUES (replace(hex(zeroblob(5000)), '0', 'y'))")
+        .unwrap();
+    let r = tool(&h, "read_query", json!({ "sql": "SELECT body FROM docs" })).await;
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert!(t["note"].as_str().unwrap().contains("untrusted"));
+    let body = t["rows"][0]["body"].as_str().unwrap();
+    assert_eq!(body, format!("{}… (10000 chars)", "y".repeat(2_000)));
+}
+
+#[tokio::test]
+async fn read_results_stop_at_the_byte_budget() {
+    let h = harness();
+    lock(&h.state).dbs[0]
+        .conn
+        .run_sql("CREATE TABLE docs (body TEXT); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 600) INSERT INTO docs SELECT replace(hex(zeroblob(5000)), '0', 'y') FROM c")
+        .unwrap();
+    let r = tool(
+        &h,
+        "read_query",
+        json!({ "sql": "SELECT body FROM docs LIMIT 600" }),
+    )
+    .await;
+    let t: Value = serde_json::from_str(&text(&r)).unwrap();
+    // Each cut cell is about 2 KB, so roughly 520 of the 600 rows fit in 1 MiB.
+    let rows = t["row_count"].as_u64().unwrap();
+    assert!(
+        (400..600).contains(&rows),
+        "rows past 1 MiB are dropped: {rows}"
+    );
+    assert_eq!(t["truncated"], true);
+    assert!(
+        text(&r).len() <= 1024 * 1024 + 64 * 1024,
+        "response stays near the budget"
+    );
+}
+
+#[tokio::test]
+async fn unknown_arguments_are_invalid_params() {
+    let h = harness();
+    let (_, v) = rpc_call(
+        &h,
+        "tools/call",
+        json!({ "name": "read_query", "arguments": { "sql": "SELECT 1", "limit": 5 } }),
+    )
+    .await;
+    assert_eq!(v["error"]["code"], ERR_INVALID_PARAMS);
+    assert!(v["error"]["message"].as_str().unwrap().contains("'limit'"));
+    let (_, v) = rpc_call(
+        &h,
+        "tools/call",
+        json!({ "name": "list_tables", "arguments": { "table_name": "users" } }),
+    )
+    .await;
+    assert_eq!(
+        v["error"]["code"], ERR_INVALID_PARAMS,
+        "list_tables takes no table_name"
+    );
+    let r = tool(
+        &h,
+        "read_query",
+        json!({ "sql": "SELECT 1", "database": "main" }),
+    )
+    .await;
+    assert_eq!(
+        r["isError"], false,
+        "database is always accepted where it is offered"
+    );
+}
+
+#[tokio::test]
+async fn writes_are_recorded_in_the_audit_log_without_row_data() {
+    let h = harness();
+    lock(&h.state).dbs[0].mcp_read_only = false;
+    let sql = "UPDATE users SET name = 'zz' || id WHERE id = 1 RETURNING name";
+    let r = tool(&h, "write_query", json!({ "sql": sql })).await;
+    assert_eq!(r["isError"], false, "{}", text(&r));
+    assert!(text(&r).contains("zz1"), "the client still gets its rows");
+
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    let line: Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(line["database"], "main");
+    assert_eq!(line["path"], "/projects/main.db");
+    assert_eq!(line["sql"], sql);
+    assert_eq!(line["rows_affected"], 1);
+    assert!(line["time"].as_str().unwrap().ends_with('Z'));
+    assert!(!log.contains("zz1"), "row data is not logged: {log}");
+}
+
+#[tokio::test]
+async fn failed_writes_are_not_logged() {
+    let h = harness();
+    lock(&h.state).dbs[0].mcp_read_only = false;
+    let r = tool(&h, "write_query", json!({ "sql": "DROP TABLE users" })).await;
+    assert_eq!(r["isError"], true);
+    assert!(!h.audit_path.exists());
 }
 
 #[tokio::test]
@@ -538,6 +725,7 @@ async fn server_starts_on_a_real_port_and_reports_conflicts() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
+    let audit_dir = tempfile::tempdir().unwrap();
     let make_ctx = || McpCtx {
         state: new_shared_state(),
         runtime: McpRuntime::with_token(
@@ -546,6 +734,7 @@ async fn server_starts_on_a_real_port_and_reports_conflicts() {
             std::env::temp_dir().join("unused-token"),
         ),
         on_write: Arc::new(|_| {}),
+        audit: AuditLog::new(audit_dir.path().join("mcp-audit.log")),
     };
 
     let first = make_ctx();

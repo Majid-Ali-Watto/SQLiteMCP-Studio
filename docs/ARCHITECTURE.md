@@ -65,8 +65,9 @@ ui/                    the window (people's front door)
                        prefs.rs: ui-prefs.json (+ one-time import of the old webview prefs)
                        tests.rs: the real App driven headlessly against a temp-file database
 mcp/                   axum MCP server (AI front door; thin)
-                       mod.rs: router, serve, McpCtx      auth.rs: Host/Origin/token/master switch
+                       mod.rs: router, serve, McpCtx      auth.rs: Host/Origin (all routes), token + master switch (/mcp)
                        rpc.rs: JSON-RPC envelope           tools.rs: tool registry + handlers
+                       audit.rs: append-only log of MCP writes (mcp-audit.log, rotated at 5 MiB)
                        runtime.rs: port, token file, bind status, master switch    tests.rs: router end to end
 state/                 mod.rs: AppState / OpenDb registry, resolve_mcp_db
                        settings.rs: db-access.json (open list, exposure per location)
@@ -111,14 +112,14 @@ The window never blocks on the database. `Backend` methods (`open_database`, `cr
 | `Null` | `null` |
 | `Integer` | number (string if `abs > 2^53`) |
 | `Real` | number (`null` if NaN/Inf) |
-| `Text` | string (lossy UTF-8) |
+| `Text` | string (lossy UTF-8); in MCP results cut to 2,000 characters with a `… (M chars)` marker |
 | `Blob` | `"<BLOB: N bytes>"` |
 
 ## Data flow examples
 
 **Browse a table:** click table → `Backend::table_data` → `Database::table_data` (validates name and `order_by` against schema, quotes identifiers, runs `COUNT(*)` and `SELECT ... LIMIT ? OFFSET ?`; a search adds `CAST(col AS TEXT) LIKE ? ESCAPE '\'` for every column, with `%`, `_` and `\` in the text taken literally) → grid renders only visible rows.
 
-**AI writes a row:** client `tools/call write_query {database, sql}` → auth + Host/Origin check → server enabled → the named database is resolved among *exposed* ones → its own `mcp_read_only` is checked → authorizer allows only INSERT/UPDATE/DELETE → executes → `on_write` → `Shell::notify(UiEvent::McpWrite)` (dropped if no window is open) → the window shows a toast and, after 150 ms of quiet, reloads the active database.
+**AI writes a row:** client `tools/call write_query {database, sql}` → auth + Host/Origin check → server enabled → the named database is resolved among *exposed* ones → its own `mcp_read_only` is checked → authorizer allows only INSERT/UPDATE/DELETE → executes → `on_write` → `Shell::notify(UiEvent::McpWrite)` (the toast is dropped if no window is open; the write is always in the audit log) → the window shows a toast and, after 150 ms of quiet, reloads the active database.
 
 ## Window and memory
 

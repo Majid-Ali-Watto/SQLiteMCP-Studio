@@ -131,15 +131,15 @@ impl AppState {
             .ok_or(AppError::NoDatabase)
     }
 
-    /// Changes MCP access for one database. Exposure is remembered for its location.
+    /// Changes MCP access for one database. Exposure is remembered for its location. The
+    /// setting is saved first; if saving fails, nothing changes in memory either.
     pub fn set_db_mcp(&mut self, id: u32, exposed: bool, read_only: bool) -> AppResult<()> {
-        let location = {
-            let db = self.db_mut(id)?;
-            db.mcp_exposed = exposed;
-            db.mcp_read_only = read_only;
-            db.location().to_string()
-        };
-        self.settings.set_exposed(&location, exposed)
+        let location = self.db(id)?.location().to_string();
+        self.settings.set_exposed(&location, exposed)?;
+        let db = self.db_mut(id)?;
+        db.mcp_exposed = exposed;
+        db.mcp_read_only = read_only;
+        Ok(())
     }
 
     /// Picks the database an MCP call refers to. Databases that are not exposed do not exist
@@ -253,6 +253,25 @@ mod tests {
         assert_eq!(s.db(a).unwrap().alias, "app");
         assert_eq!(s.db(b).unwrap().alias, "app-2");
         assert_eq!(s.db(c).unwrap().alias, "APP-3");
+    }
+
+    #[test]
+    fn failed_save_leaves_mcp_access_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the settings folder should be: saving can never succeed.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut s = AppState::default();
+        s.set_settings_store(SettingsStore::load(blocker.join("db-access.json")));
+        let a = s.add_db(mem("/p/a.db"));
+        assert!(s.set_db_mcp(a, false, false).is_err());
+        let db = s.db(a).unwrap();
+        assert!(
+            db.mcp_exposed,
+            "exposure must not change when it was not saved"
+        );
+        assert!(db.mcp_read_only);
+        assert!(s.resolve_mcp_db(None).is_ok());
     }
 
     #[test]
