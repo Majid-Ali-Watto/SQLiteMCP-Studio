@@ -60,6 +60,8 @@ pub(super) fn collect_rows(
 ) -> rusqlite::Result<(Vec<String>, Vec<Vec<Value>>, bool)> {
     let columns: Vec<String> = stmt.column_names().map(String::from).collect();
     let n = columns.len();
+    // The MCP output repeats every column name as a key in each row object, so those bytes count.
+    let key_bytes: usize = columns.iter().map(|c| c.len() + 6).sum();
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     let mut truncated = false;
@@ -71,7 +73,7 @@ pub(super) fn collect_rows(
         }
         let values = row_to_json(row, n, budget.map(|b| b.cell_chars))?;
         if let Some(b) = budget {
-            let size: usize = values.iter().map(cell_bytes).sum();
+            let size = key_bytes + values.iter().map(cell_bytes).sum::<usize>();
             if used + size > b.bytes {
                 truncated = true;
                 break;
@@ -138,12 +140,36 @@ mod tests {
         assert_eq!(rows[0][0], Value::from("nnnnnnnnnn… (50 chars)"));
 
         let mut stmt = conn.prepare("SELECT note FROM users").unwrap();
+        // One row is 24 bytes of cell plus 10 bytes of the "note" key.
         let tight = Budget {
             cell_chars: 10,
-            bytes: 25,
+            bytes: 40,
         };
         let (_, rows, truncated) = collect_rows(&mut stmt, 100, Some(tight)).unwrap();
         assert_eq!(rows.len(), 1, "the second row would exceed the budget");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn budget_counts_the_column_names_repeated_in_every_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        let cols: Vec<String> = (0..10)
+            .map(|i| format!("\"{}{i}\" INTEGER", "c".repeat(40)))
+            .collect();
+        conn.execute_batch(&format!(
+            "CREATE TABLE w ({}); INSERT INTO w VALUES (1,1,1,1,1,1,1,1,1,1); \
+             INSERT INTO w VALUES (1,1,1,1,1,1,1,1,1,1);",
+            cols.join(", ")
+        ))
+        .unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM w").unwrap();
+        let budget = Budget {
+            cell_chars: 10,
+            bytes: 1_000,
+        };
+        // Cells are 80 bytes a row, but each row object also carries ~540 bytes of keys.
+        let (_, rows, truncated) = collect_rows(&mut stmt, 100, Some(budget)).unwrap();
+        assert_eq!(rows.len(), 1);
         assert!(truncated);
     }
 
