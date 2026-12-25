@@ -72,7 +72,7 @@ mcp/                   axum MCP server (AI front door; thin)
                        runtime.rs: port, token file, bind status, master switch    tests.rs: router end to end
 state/                 mod.rs: AppState / OpenDb registry, resolve_mcp_db
                        settings.rs: db-access.json (open list, exposure per location)
-export.rs              CSV / JSON writers; export_table for any Database
+export.rs              CSV / JSON writers; export_table / export_query for any Database
 domain/                engine-independent: model.rs (Schema, TableData, QueryResult, ...),
                        database.rs (the Database trait, Access, GuardOpts), limits.rs, value.rs (JSON rules)
 drivers/               mod.rs: open(location) / create(location) pick the engine
@@ -104,7 +104,7 @@ error.rs               AppError (thiserror)
 
 ### UI ↔ backend
 
-The window never blocks on the database. `Backend` methods (`open_database`, `create_database`, `schema`, `table_data`, `run_sql`, `update_cell`, `insert_row`, `delete_row`, `snippet`, `rename_table`, `empty_table`, `drop_object`, `maintain`, `export_table`, `export_rows`, `set_database_mcp`, `reveal`, file dialogs) run on a worker thread and return a `Job`; the panel polls it each frame and the worker wakes the window when it finishes. `mcp_info`, `set_mcp_enabled` and `regenerate_mcp_token` touch only `McpRuntime` (no state lock).
+The window never blocks on the database. `Backend` methods (`open_database`, `create_database`, `schema`, `table_data`, `run_sql`, `update_cell`, `insert_row`, `delete_row`, `snippet`, `rename_table`, `empty_table`, `drop_object`, `maintain`, `export_table`, `export_query`, `export_rows`, `set_database_mcp`, `reveal`, file dialogs) run on a worker thread and return a `Job`; the panel polls it each frame and the worker wakes the window when it finishes. `mcp_info`, `set_mcp_enabled` and `regenerate_mcp_token` touch only `McpRuntime` (no state lock).
 
 `run_sql` classifies a statement with `Statement::column_count() > 0` (SELECT, PRAGMA, EXPLAIN, `... RETURNING`) versus not (INSERT/UPDATE/DELETE/CREATE/DROP, reported via `rows_affected`). Rows are capped at 5,000; `truncated = true` if more existed.
 

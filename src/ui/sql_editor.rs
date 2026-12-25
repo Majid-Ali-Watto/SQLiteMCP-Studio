@@ -36,8 +36,10 @@ pub struct SqlEditor {
     /// Text selected in the editor: when there is some, only that part runs.
     selection: String,
     result: Option<QueryResult>,
+    /// The SQL that made `result`: the text may have changed since.
+    result_sql: String,
     error: Option<String>,
-    running: Option<Job<QueryResult>>,
+    running: Option<(String, Job<QueryResult>)>,
     /// A statement template being built for this editor.
     snippet: Option<Job<String>>,
     cell: Option<CellSelection>,
@@ -69,6 +71,7 @@ impl SqlEditor {
             text: DEFAULT_SQL.to_string(),
             selection: String::new(),
             result: None,
+            result_sql: String::new(),
             error: None,
             running: None,
             snippet: None,
@@ -150,18 +153,19 @@ impl SqlEditor {
         self.error = None;
         self.cell = None;
         prefs.add_sql_history(&sql);
-        self.running = Some(backend.run_sql(self.db, sql));
+        self.running = Some((sql.clone(), backend.run_sql(self.db, sql)));
     }
 
     /// Applies a finished query. Returns true when it changed data (the app then refreshes).
     pub fn update(&mut self, backend: &Backend, toasts: &mut Toasts) -> bool {
         let mut mutated = false;
-        if let Some(job) = self.running.take() {
+        if let Some((sql, job)) = self.running.take() {
             match job.poll() {
-                None => self.running = Some(job),
+                None => self.running = Some((sql, job)),
                 Some(Ok(r)) => {
                     mutated = r.rows_affected > 0 || !r.returns_rows;
                     self.result = Some(r);
+                    self.result_sql = sql;
                     self.grid.reset();
                 }
                 Some(Err(e)) => {
@@ -305,9 +309,16 @@ impl SqlEditor {
                             );
                             if r.returns_rows {
                                 if let Some(format) = export_buttons(ui, !self.exporter.busy()) {
-                                    let source = Source::Rows {
-                                        columns: r.columns.clone(),
-                                        rows: r.rows.clone(),
+                                    let (columns, rows) = (r.columns.clone(), r.rows.clone());
+                                    let source = if r.truncated {
+                                        Source::Query {
+                                            db: self.db,
+                                            sql: self.result_sql.clone(),
+                                            columns,
+                                            held: rows,
+                                        }
+                                    } else {
+                                        Source::Rows { columns, rows }
                                     };
                                     self.exporter
                                         .start(cx.backend, "query-result", source, format);

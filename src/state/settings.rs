@@ -4,7 +4,7 @@ use crate::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Which databases were open and, per database, whether the user exposed it to MCP clients.
 /// Read-Write is never stored.
@@ -92,9 +92,18 @@ impl SettingsStore {
             open: self.open.clone(),
         })
         .map_err(|e| AppError::Invalid(format!("Cannot save settings: {e}")))?;
-        fs::write(file, text)?;
+        replace_file(file, &text)?;
         Ok(())
     }
+}
+
+/// Writes beside the file and renames over it: an interrupted save must not leave a truncated
+/// file, which would load as defaults and be overwritten (losing Hidden choices, saved queries).
+pub(crate) fn replace_file(file: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(".tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, file)
 }
 
 /// Reads the current format, or the first version of the file: a bare `{path: exposed}` map.
@@ -124,6 +133,19 @@ mod tests {
         let store = SettingsStore::load(file);
         assert_eq!(store.exposed("/p/a.db"), None);
         assert!(store.open_locations().is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db-access.json");
+        let mut store = SettingsStore::load(file.clone());
+        store.set_exposed("/p/a.db", false).unwrap();
+        let before = fs::read_to_string(&file).unwrap();
+        // The temporary file cannot be created, so the save fails and the old file stays whole.
+        fs::create_dir(dir.path().join("db-access.json.tmp")).unwrap();
+        assert!(store.set_exposed("/p/b.db", true).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
     }
 
     #[test]

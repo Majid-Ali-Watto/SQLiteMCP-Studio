@@ -18,7 +18,7 @@ A cross-platform desktop SQLite viewer with a built-in [Model Context Protocol](
 - Data browser: virtualized grid, column sorting, pagination, search across all columns, cell inspector panel (JSON/text).
 - **Inline editing:** double-click a cell in a table that has a primary key, `Enter` saves, `Esc` cancels, a NULL button sets NULL. Views, tables without a primary key and BLOB cells are read-only.
 - **Add row:** a form with one field per column; empty fields use the column's default.
-- Export a whole table or view, or the current SQL result, to CSV or JSON.
+- Export a whole table or view, or the current SQL result (all of it, beyond the 5,000 rows shown), to CSV or JSON.
 - SQL editor: SQL highlighting, line numbers, completion of keywords, tables and `table.` columns, `Ctrl/Cmd+Enter` runs the selected text (or everything when nothing is selected; with several statements only the last result is shown), execution time, error banner, results capped at 5,000 rows, query history and named saved queries.
 - Embedded MCP server on `127.0.0.1:3333` (Streamable HTTP, bearer-token auth) with `list_tables`, `describe_table`, `read_query`, `write_query`.
 - Remembers page size, the last active database, the open tab, sidebar width, editor height, query history and saved queries between launches.

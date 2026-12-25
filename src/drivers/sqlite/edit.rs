@@ -62,13 +62,22 @@ fn key_match(info: &TableInfo, key: &[KeyPart]) -> AppResult<(String, Vec<Sql>)>
     Ok((condition, params))
 }
 
-/// Runs `work` inside a savepoint: kept when it succeeds, undone when it fails.
+/// Runs `work` inside a savepoint: kept when it succeeds, undone when it fails. RELEASE is the
+/// commit when no transaction is open; if that commit fails (SQLITE_BUSY), SQLite keeps the
+/// transaction open, so the failure is rolled back as well.
 fn in_savepoint<T>(conn: &Connection, work: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+    let opens_transaction = conn.is_autocommit();
     conn.execute_batch("SAVEPOINT row_edit")?;
-    let outcome = work();
-    match &outcome {
-        Ok(_) => conn.execute_batch("RELEASE row_edit")?,
-        Err(_) => conn.execute_batch("ROLLBACK TO row_edit; RELEASE row_edit")?,
+    let outcome = work().and_then(|value| {
+        conn.execute_batch("RELEASE row_edit")?;
+        Ok(value)
+    });
+    if outcome.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO row_edit; RELEASE row_edit");
+        // The RELEASE above can fail again, leaving an empty transaction that we opened.
+        if opens_transaction && !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
     }
     outcome
 }
@@ -363,6 +372,41 @@ mod tests {
             Some("anna"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_commit_refused_by_another_reader_leaves_no_open_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a');")
+            .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        // Another connection holds a read transaction, so this commit cannot get its lock.
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM t")
+            .unwrap();
+        reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        let key = vec![KeyPart {
+            column: "id".into(),
+            value: Value::from(1),
+        }];
+        assert!(update_cell(&conn, "t", &key, "name", Some("b")).is_err());
+        assert!(
+            conn.is_autocommit(),
+            "the failed edit must not stay pending in an open transaction"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "a");
     }
 
     #[test]

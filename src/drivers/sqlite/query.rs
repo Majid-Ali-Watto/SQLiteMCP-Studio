@@ -119,6 +119,36 @@ pub(super) fn run_sql(conn: &Connection, sql: &str) -> AppResult<QueryResult> {
     Ok(result)
 }
 
+/// Streams the last result set of `sql` when every statement in it only reads (see
+/// `Database::scan_query`). The statements before it are checked but not run again.
+pub(super) fn scan_query(
+    conn: &Connection,
+    sql: &str,
+    columns: &[String],
+    each_row: &mut dyn FnMut(&[Value]) -> AppResult<()>,
+) -> AppResult<bool> {
+    let mut batch = rusqlite::Batch::new(conn, sql);
+    let mut last = None;
+    loop {
+        match batch.next() {
+            Ok(Some(stmt)) if !stmt.readonly() => return Ok(false),
+            Ok(Some(stmt)) if stmt.column_count() > 0 => last = Some(stmt),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            // For example a CREATE TABLE that already ran.
+            Err(_) => return Ok(false),
+        }
+    }
+    let Some(mut stmt) = last.filter(|s| s.column_names().eq(columns)) else {
+        return Ok(false);
+    };
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        each_row(&row_to_json(row, columns.len(), None)?)?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{fixture, many_rows};

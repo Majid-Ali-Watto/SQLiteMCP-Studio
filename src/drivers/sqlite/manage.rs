@@ -126,10 +126,19 @@ pub(super) fn snippet(conn: &Connection, table: &str, kind: Snippet) -> AppResul
         }
         Snippet::Update => {
             let pk: Vec<&str> = info.primary_key().iter().map(|c| c.name.as_str()).collect();
-            let set = info
+            // A table whose columns are all key columns gets every column in SET.
+            let non_key: Vec<_> = info
                 .columns
                 .iter()
                 .filter(|c| !pk.contains(&c.name.as_str()))
+                .collect();
+            let set_columns = if non_key.is_empty() {
+                info.columns.iter().collect()
+            } else {
+                non_key
+            };
+            let set = set_columns
+                .into_iter()
                 .map(|c| format!("{} = ?", quote_ident(&c.name)))
                 .collect::<Vec<_>>()
                 .join(",\n    ");
@@ -252,6 +261,15 @@ mod tests {
         assert!(snippet(&conn, "nokey", Snippet::Delete)
             .unwrap()
             .ends_with("WHERE rowid = ?;"));
+        // A link table whose columns are all key columns still gets a complete SET.
+        conn.execute_batch("CREATE TABLE link (a, b, PRIMARY KEY (a, b))")
+            .unwrap();
+        let link_update = snippet(&conn, "link", Snippet::Update).unwrap();
+        assert!(
+            link_update.contains("SET \"a\" = ?,\n    \"b\" = ?"),
+            "{link_update}"
+        );
+        conn.prepare(&link_update).unwrap();
         // Every template parses (with its placeholders) as the statement it claims to be.
         for kind in [
             Snippet::Select,

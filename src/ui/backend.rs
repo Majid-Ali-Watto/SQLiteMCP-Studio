@@ -7,7 +7,7 @@ use crate::domain::{
 };
 use crate::drivers;
 use crate::error::{AppError, AppResult};
-use crate::export::{self, Format};
+use crate::export::{self, Exported, Format};
 use crate::mcp::{McpRuntime, McpStatus};
 use crate::state::{lock, OpenDbInfo, SharedState};
 use eframe::egui;
@@ -255,10 +255,36 @@ impl Backend {
 
     // -- export -------------------------------------------------------------------
 
-    /// Writes a whole table or view to a file. Resolves to the number of rows written.
-    pub fn export_table(&self, id: u32, table: String, path: String, format: Format) -> Job<usize> {
+    /// Writes a whole table or view to a file.
+    pub fn export_table(
+        &self,
+        id: u32,
+        table: String,
+        path: String,
+        format: Format,
+    ) -> Job<Exported> {
         self.with_state(move |s| {
-            export::export_table(s.db_mut(id)?.conn.as_mut(), &table, &path, format)
+            let rows = export::export_table(s.db_mut(id)?.conn.as_mut(), &table, &path, format)?;
+            Ok(Exported {
+                rows,
+                complete: true,
+            })
+        })
+    }
+
+    /// Writes a SQL result to a file, running the query again for the rows the UI doesn't hold.
+    pub fn export_query(
+        &self,
+        id: u32,
+        sql: String,
+        columns: Vec<String>,
+        held: Vec<Vec<Value>>,
+        path: String,
+        format: Format,
+    ) -> Job<Exported> {
+        self.with_state(move |s| {
+            let db = s.db_mut(id)?.conn.as_mut();
+            export::export_query(db, &sql, &columns, &held, &path, format)
         })
     }
 
@@ -269,10 +295,14 @@ impl Backend {
         rows: Vec<Vec<Value>>,
         path: String,
         format: Format,
-    ) -> Job<usize> {
+    ) -> Job<Exported> {
         self.spawn(move || {
-            export::write_file(&path, format, &columns, |w| {
+            let rows = export::write_file(&path, format, &columns, |w| {
                 rows.iter().try_for_each(|r| w.write_row(r))
+            })?;
+            Ok(Exported {
+                rows,
+                complete: true,
             })
         })
     }

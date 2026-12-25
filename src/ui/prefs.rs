@@ -84,7 +84,7 @@ impl Prefs {
                 std::fs::create_dir_all(dir)?;
             }
             let text = serde_json::to_string_pretty(&self.data).map_err(std::io::Error::other)?;
-            std::fs::write(file, text)
+            crate::state::settings::replace_file(file, &text)
         };
         // Preferences are a convenience only.
         if let Err(e) = write() {
@@ -267,6 +267,17 @@ mod tests {
         assert_eq!(p.sql_history().len(), 50);
         p.clear_sql_history();
         assert!(p.sql_history().is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Prefs::load(dir.path());
+        p.save_query("q1", "SELECT 1");
+        std::fs::create_dir(dir.path().join("ui-prefs.json.tmp")).unwrap();
+        p.save_query("q2", "SELECT 2");
+        let kept = Prefs::load(dir.path());
+        assert_eq!(kept.saved_queries().len(), 1);
     }
 
     #[test]

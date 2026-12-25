@@ -1,7 +1,7 @@
 //! The single state shared by the UI and the MCP server: every open database with its MCP
 //! access rules. (The MCP master switch lives in `McpRuntime`, readable without this lock.)
 
-mod settings;
+pub(crate) mod settings;
 
 pub use settings::SettingsStore;
 

@@ -1,11 +1,11 @@
 //! Export to CSV / JSON: ask for a path, write the file in the background, report a toast.
 
 use super::backend::{Backend, Job};
-use super::format::plural;
+use super::format::{plural, thousands};
 use super::icons;
 use super::theme::*;
 use super::widgets::{outline_button, Toasts};
-use crate::export::Format;
+use crate::export::{Exported, Format};
 use eframe::egui::{RichText, Ui};
 use serde_json::Value;
 
@@ -19,6 +19,13 @@ pub enum Source {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
+    /// A SQL result with more rows than the UI holds.
+    Query {
+        db: u32,
+        sql: String,
+        columns: Vec<String>,
+        held: Vec<Vec<Value>>,
+    },
 }
 
 enum Step {
@@ -28,7 +35,7 @@ enum Step {
         format: Format,
     },
     Writing {
-        job: Job<usize>,
+        job: Job<Exported>,
         path: String,
     },
 }
@@ -75,6 +82,12 @@ impl Exporter {
                         Source::Rows { columns, rows } => {
                             backend.export_rows(columns, rows, path.clone(), format)
                         }
+                        Source::Query {
+                            db,
+                            sql,
+                            columns,
+                            held,
+                        } => backend.export_query(db, sql, columns, held, path.clone(), format),
                     };
                     Some(Step::Writing { job, path })
                 }
@@ -86,8 +99,8 @@ impl Exporter {
             },
             Step::Writing { job, path } => match job.poll() {
                 None => Some(Step::Writing { job, path }),
-                Some(Ok(n)) => {
-                    toasts.success(format!("Exported {} to {path}", plural(n, "row")));
+                Some(Ok(done)) => {
+                    report(toasts, done, &path);
                     None
                 }
                 Some(Err(e)) => {
@@ -96,6 +109,18 @@ impl Exporter {
                 }
             },
         };
+    }
+}
+
+fn report(toasts: &mut Toasts, done: Exported, path: &str) {
+    if done.complete {
+        toasts.success(format!("Exported {} to {path}", plural(done.rows, "row")));
+    } else {
+        toasts.error(format!(
+            "Exported only the first {} rows to {path}: this SQL also changes data, so it can't \
+             run again for the rest.",
+            thousands(done.rows as i128)
+        ));
     }
 }
 
@@ -128,4 +153,20 @@ pub fn export_buttons(ui: &mut Ui, enabled: bool) -> Option<Format> {
         icon(ui);
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_export_says_so() {
+        let mut toasts = Toasts::default();
+        for (rows, complete) in [(5010, true), (5000, false)] {
+            report(&mut toasts, Exported { rows, complete }, "/x.csv");
+        }
+        let texts = toasts.texts();
+        assert_eq!(texts[0], "Exported 5,010 rows to /x.csv");
+        assert!(texts[1].starts_with("Exported only the first 5,000 rows to /x.csv"));
+    }
 }

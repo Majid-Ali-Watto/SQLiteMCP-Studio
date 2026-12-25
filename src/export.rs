@@ -152,6 +152,34 @@ pub fn export_table(
     })
 }
 
+/// What an export wrote. `complete` is false when only the rows on screen could be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exported {
+    pub rows: usize,
+    pub complete: bool,
+}
+
+/// Writes a SQL result that the editor's row cap cut short: every row when the query can run
+/// again, else the rows already `held`.
+pub fn export_query(
+    db: &mut dyn Database,
+    sql: &str,
+    columns: &[String],
+    held: &[Vec<Value>],
+    path: &str,
+    format: Format,
+) -> AppResult<Exported> {
+    let mut complete = false;
+    let rows = write_file(path, format, columns, |writer| {
+        complete = db.scan_query(sql, columns, &mut |row| writer.write_row(row))?;
+        if !complete {
+            held.iter().try_for_each(|r| writer.write_row(r))?;
+        }
+        Ok(())
+    })?;
+    Ok(Exported { rows, complete })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +254,44 @@ mod tests {
             "existing file survives a failed export"
         );
         assert!(!dir.path().join("out.CSV.part").exists());
+    }
+
+    #[test]
+    fn a_cut_off_query_is_exported_whole_unless_it_writes() {
+        use crate::domain::limits::UI_MAX_ROWS;
+        use crate::drivers::sqlite::test_support::many_rows;
+        let mut db = SqliteDatabase::from_connection(many_rows(UI_MAX_ROWS + 10), "/p/many.db");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.csv");
+        let path = path.to_str().unwrap();
+        let mut export = |sql: &str| {
+            let r = db.run_sql(sql).unwrap();
+            assert!(r.truncated, "{sql}");
+            export_query(&mut db, sql, &r.columns, &r.rows, path, Format::Csv).unwrap()
+        };
+
+        let whole = Exported {
+            rows: UI_MAX_ROWS + 10,
+            complete: true,
+        };
+        assert_eq!(export("SELECT n FROM t ORDER BY n DESC;"), whole);
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("n\r\n5010\r\n") && text.ends_with("\r\n1\r\n"));
+        // Only the last result set is shown, so only that one is exported.
+        assert_eq!(export("SELECT 1 AS n; SELECT n FROM t; -- end"), whole);
+
+        // Running these again would change data a second time, or fail.
+        let cut = Exported {
+            rows: UI_MAX_ROWS,
+            complete: false,
+        };
+        assert_eq!(export("UPDATE t SET n = n + 1 RETURNING n"), cut);
+        assert_eq!(
+            export("CREATE TABLE copy AS SELECT n FROM t; SELECT n FROM copy"),
+            cut
+        );
+        let low = db.run_sql("SELECT MIN(n) FROM t").unwrap();
+        assert_eq!(low.rows[0][0], json!(2), "the update ran once");
     }
 
     #[test]

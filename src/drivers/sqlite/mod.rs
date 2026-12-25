@@ -120,6 +120,15 @@ impl Database for SqliteDatabase {
         query::run_sql(&self.conn, sql)
     }
 
+    fn scan_query(
+        &mut self,
+        sql: &str,
+        columns: &[String],
+        each_row: &mut dyn FnMut(&[Value]) -> AppResult<()>,
+    ) -> AppResult<bool> {
+        query::scan_query(&self.conn, sql, columns, each_row)
+    }
+
     fn run_guarded(
         &mut self,
         sql: &str,

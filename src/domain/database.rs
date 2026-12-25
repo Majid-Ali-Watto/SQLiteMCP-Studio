@@ -124,6 +124,16 @@ pub trait Database: Send {
     /// Runs SQL typed by the user in the app (one or more statements, unrestricted).
     fn run_sql(&mut self, sql: &str) -> AppResult<QueryResult>;
 
+    /// Runs the query behind a [`Self::run_sql`] result again, without its row cap, and calls
+    /// `each_row` for every row. Returns false without calling it when that isn't safe or
+    /// wouldn't match: a statement in `sql` writes, or the result no longer has these `columns`.
+    fn scan_query(
+        &mut self,
+        sql: &str,
+        columns: &[String],
+        each_row: &mut dyn FnMut(&[Value]) -> AppResult<()>,
+    ) -> AppResult<bool>;
+
     /// Runs one statement for an MCP client, restricted to `access` and to `opts`.
     fn run_guarded(&mut self, sql: &str, access: Access, opts: GuardOpts)
         -> AppResult<QueryResult>;
